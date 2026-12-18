@@ -1,6 +1,7 @@
 #include "quack_server.hpp"
 
 #include "quack_error_codes.hpp"
+#include "quack_log.hpp"
 
 #include <algorithm>
 #include <random>
@@ -61,7 +62,9 @@ void ClientDataStream::Finish(uint64_t total) {
 		} else {
 			total_batches = total;
 			if (!received.empty() && *received.rbegin() > total) {
-				error = "The client data stream holds a batch beyond its announced count of " + std::to_string(total);
+				error = "The client data stream holds a batch beyond its announced "
+				        "count of " +
+				        std::to_string(total);
 			} else if (received.size() < total) {
 				error = "Quack stream ended with " + std::to_string(received.size()) + " of " + std::to_string(total) +
 				        " batches received";
@@ -69,6 +72,24 @@ void ClientDataStream::Finish(uint64_t total) {
 		}
 	}
 	cv.notify_all();
+}
+
+//===--------------------------------------------------------------------===//
+// Result streams
+//===--------------------------------------------------------------------===//
+void ResultStream::Release(std::map<uint64_t, Batch>::iterator entry) {
+	buffered_bytes -= entry->second.bytes;
+	if (retain_all) {
+		retained_rows += entry->second.rows;
+		retained.emplace(entry->first, std::move(entry->second));
+	}
+	batches.erase(entry);
+}
+
+void ResultStream::DropRetention() {
+	retain_all = false;
+	retained.clear();
+	retained_rows = 0;
 }
 
 //===--------------------------------------------------------------------===//
@@ -136,7 +157,8 @@ void Session::AbortStatement(const std::string &reason) {
 	}
 }
 
-//! Runs the statements of a PREPARE and cuts the rows of the last one into batches
+//! Runs the statements of a PREPARE and cuts the rows of the last one into
+//! batches
 static void DriveQuery(Session &session, std::shared_ptr<ResultStream> stream, std::string sql,
                        idx_t target_batch_bytes) {
 	current_session = &session;
@@ -150,26 +172,40 @@ static void DriveQuery(Session &session, std::shared_ptr<ResultStream> stream, s
 		if (statements.empty()) {
 			throw InvalidInputException("No statement to prepare");
 		}
-		for (idx_t i = 0; i + 1 < statements.size(); i++) {
-			session.connection.Execute(statements[i]).Drain();
-		}
-		auto result = session.connection.Execute(statements.back());
+		// the first statement that returns rows is the result, as DuckDB does for a
+		// chain of statements; without one, the result of the last statement
+		std::optional<QueryResult> result;
 		std::optional<DataChunk> first;
-		std::optional<Schema> schema;
-		try {
-			schema = result.GetSchema();
-		} catch (Exception &ex) {
-			if (ex.GetCode() != DUCKDB_V2_ERROR_INPUT_METADATA_DEFERRED) {
-				throw;
+		idx_t result_index = 0;
+		for (; result_index < statements.size(); result_index++) {
+			auto current = session.connection.Execute(statements[result_index]);
+			std::optional<DataChunk> current_first;
+			std::optional<ResultType> type;
+			try {
+				type = current.GetResultType();
+			} catch (Exception &ex) {
+				if (ex.GetCode() != DUCKDB_V2_ERROR_INPUT_METADATA_DEFERRED) {
+					throw;
+				}
+				current_first = current.FetchChunk();
+				type = current.GetResultType();
 			}
-			first = result.FetchChunk();
-			schema = result.GetSchema();
+			if (*type == ResultType::QUERY_RESULT || result_index + 1 == statements.size()) {
+				result = std::move(current);
+				first = std::move(current_first);
+				break;
+			}
+			current.Drain();
+		}
+		auto schema = result->GetSchema();
+		if (schema.GetFieldCount() == 0) {
+			throw InvalidInputException("Query did not return any columns");
 		}
 		{
 			std::lock_guard<std::mutex> guard(stream->lock);
-			for (idx_t i = 0; i < schema->GetFieldCount(); i++) {
-				stream->types.push_back(schema->GetFieldType(i).Serialize(WIRE_STORAGE_VERSION));
-				stream->names.emplace_back(schema->GetFieldName(i));
+			for (idx_t i = 0; i < schema.GetFieldCount(); i++) {
+				stream->types.push_back(schema.GetFieldType(i).Serialize(WIRE_STORAGE_VERSION));
+				stream->names.emplace_back(schema.GetFieldName(i));
 			}
 			stream->bound = true;
 		}
@@ -190,7 +226,7 @@ static void DriveQuery(Session &session, std::shared_ptr<ResultStream> stream, s
 			stream->cv.notify_all();
 		};
 		while (true) {
-			DataChunk chunk = first ? std::move(*first) : result.FetchChunk();
+			DataChunk chunk = first ? std::move(*first) : result->FetchChunk();
 			first.reset();
 			if (!chunk || chunk.GetRowCount() == 0) {
 				break;
@@ -206,6 +242,10 @@ static void DriveQuery(Session &session, std::shared_ptr<ResultStream> stream, s
 		if (!batch.chunks.empty()) {
 			publish();
 		}
+		result.reset();
+		for (result_index++; result_index < statements.size(); result_index++) {
+			session.connection.Execute(statements[result_index]).Drain();
+		}
 		{
 			std::lock_guard<std::mutex> guard(stream->lock);
 			stream->finished = true;
@@ -220,9 +260,10 @@ static void DriveQuery(Session &session, std::shared_ptr<ResultStream> stream, s
 	stream->cv.notify_all();
 	std::map<std::string, std::shared_ptr<ClientDataStream>> streams;
 	{
+		// the streams stay registered until the next statement, so that the
+		// client's later sends get the error
 		std::lock_guard<std::mutex> guard(session.lock);
-		streams = std::move(session.client_streams);
-		session.client_streams.clear();
+		streams = session.client_streams;
 		auto expected = QueryState::ACTIVE;
 		session.query_state.compare_exchange_strong(expected, QueryState::FINISHED);
 	}
@@ -289,8 +330,12 @@ std::vector<ConnectionSnapshot> Server::Snapshot() {
 	std::vector<ConnectionSnapshot> result;
 	for (auto &session : list) {
 		std::lock_guard<std::mutex> guard(session->lock);
+		std::optional<idx_t> cached_rows;
+		if (session->cache) {
+			cached_rows = session->cache->retained_rows;
+		}
 		result.push_back(ConnectionSnapshot {session->id, session->client_id_hash, session->sql_query,
-		                                     session->query_state.load(), session->query_started_at_us});
+		                                     session->query_state.load(), session->query_started_at_us, cached_rows});
 	}
 	std::sort(result.begin(), result.end(), [](const ConnectionSnapshot &a, const ConnectionSnapshot &b) {
 		return a.connection_id < b.connection_id;
@@ -304,14 +349,125 @@ std::shared_ptr<Session> Server::GetSession(const std::string &id) {
 	return entry == sessions.end() ? nullptr : entry->second;
 }
 
-std::string Server::Handle(const std::string &body, const std::string &) {
+//! A global setting of the instance; `default_value` when it has none or the
+//! instance is closed
+static uint64_t InstanceUBigintSetting(const InstanceRef &instance, const char *name, uint64_t default_value) {
+	try {
+		auto setting = instance.GetSetting(name);
+		if (setting && !setting->IsNull()) {
+			return setting->Get<uint64_t>();
+		}
+	} catch (...) {
+	}
+	return default_value;
+}
+
+//! Whether a global boolean setting of the instance is on
+static bool InstanceBoolSetting(const InstanceRef &instance, const char *name) {
+	try {
+		auto setting = instance.GetSetting(name);
+		return setting && !setting->IsNull() && setting->Get<bool>();
+	} catch (...) {
+		return false;
+	}
+}
+
+void Server::SyncCache(Session &session, ResultStream &stream) {
+	std::lock_guard<std::mutex> guard(session.lock);
+	if (!session.cache || session.cache->stream.get() != &stream) {
+		return;
+	}
+	// the global setting: the session's connection may be running its statement
+	// on another thread
+	auto max_rows = InstanceUBigintSetting(instance, "quack_cache_max_rows", 100000);
+	std::lock_guard<std::mutex> stream_guard(stream.lock);
+	if (max_rows != 0 && stream.retained_rows > max_rows) {
+		// too large to keep for a reconnect: the acks release the batches again
+		stream.DropRetention();
+		session.cache.reset();
+		return;
+	}
+	session.cache->retained_rows = stream.retained_rows;
+	session.cache->last_served_at = std::chrono::steady_clock::now();
+}
+
+void Server::SweepExpiredCaches() {
+	std::vector<std::shared_ptr<Session>> list;
+	{
+		std::lock_guard<std::mutex> guard(sessions_lock);
+		for (auto &entry : sessions) {
+			list.push_back(entry.second);
+		}
+	}
+	if (list.empty()) {
+		return;
+	}
+	auto ttl_seconds = InstanceUBigintSetting(instance, "quack_result_ttl", 0);
+	if (ttl_seconds == 0) {
+		return;
+	}
+	// saturates: a TTL beyond the range of the clock never expires
+	constexpr uint64_t MAX_TTL_SECONDS = 1000000000000ULL;
+	if (ttl_seconds >= MAX_TTL_SECONDS) {
+		return;
+	}
+	auto now = std::chrono::steady_clock::now();
+	auto ttl = std::chrono::seconds(static_cast<int64_t>(ttl_seconds));
+	std::vector<std::shared_ptr<Session>> abandoned;
+	for (auto &session : list) {
+		std::unique_lock<std::mutex> guard(session->lock, std::try_to_lock);
+		if (!guard.owns_lock()) {
+			// a handler is busy with the session: the next sweep looks again
+			continue;
+		}
+		if (!session->cache || now - session->cache->last_served_at <= ttl) {
+			continue;
+		}
+		auto cached = std::move(session->cache->stream);
+		session->cache.reset();
+		if (!cached) {
+			continue;
+		}
+		std::lock_guard<std::mutex> stream_guard(cached->lock);
+		cached->DropRetention();
+		if (cached == session->stream && !(cached->finished && cached->batches.empty())) {
+			// the client walked away from a result it did not read: a later FETCH
+			// gets this error
+			if (!cached->error) {
+				cached->error = Message::Error("Interrupted: Query was interrupted", "INTERRUPT");
+			}
+			session->query_state = QueryState::CANCELLED;
+			abandoned.push_back(session);
+		}
+	}
+	for (auto &session : abandoned) {
+		// releases the query, which joins its thread: outside the locks
+		session->AbortStatement("Query was interrupted");
+	}
+}
+
+std::string Server::Handle(const std::string &body, const std::string &client_address) {
+	// every request gets a log row, also one turned away early or one that fails
+	// to decode
+	bool should_log = QuackLoggingEnabled(instance);
+	auto start = should_log ? QuackNowMillis() : 0;
+	RequestLogRecord record;
 	Message response;
 	try {
-		response = Dispatch(body);
+		response = Dispatch(body, should_log ? &record : nullptr);
 	} catch (std::exception &ex) {
 		response = ErrorFromException(ex);
 	} catch (...) {
 		response = Message::Error("Unknown error while handling request");
+	}
+	if (should_log) {
+		record.duration_ms = QuackNowMillis() - start;
+		record.response_type = response.type;
+		if (response.type == MessageType::ERROR_RESPONSE) {
+			record.error = response.error_message;
+		}
+		record.client_address = client_address;
+		WriteQuackLog(instance, control.GetFactory(), record);
 	}
 	return EncodeMessage(response);
 }
@@ -357,8 +513,14 @@ static Message CallbackFailure(const std::string &check, const std::string &erro
 	return Message::Error(check + " callback failed: " + error);
 }
 
-Message Server::Dispatch(const std::string &body) {
+Message Server::Dispatch(const std::string &body, RequestLogRecord *record) {
+	SweepExpiredCaches();
 	auto request = DecodeMessage(body, &control.GetFactory());
+	if (record) {
+		record->message_type = request.type;
+		record->connection_id = request.connection_id;
+		record->client_query_id = request.client_query_id;
+	}
 	switch (request.type) {
 	case MessageType::CONNECTION_REQUEST:
 		return HandleConnect(request);
@@ -376,6 +538,12 @@ Message Server::Dispatch(const std::string &body) {
 	auto session = GetSession(request.connection_id);
 	if (!session) {
 		return Message::Error("Invalid connection id");
+	}
+	if (record) {
+		record->client_id_hash = session->client_id_hash;
+		if (request.type == MessageType::PREPARE_REQUEST) {
+			record->query = request.sql_query;
+		}
 	}
 	if (!session->TryRenewLease()) {
 		{
@@ -403,8 +571,9 @@ Message Server::Dispatch(const std::string &body) {
 			sessions.erase(entry);
 		}
 		session.reset();
-		// the last reference closes the session: off this thread, its statement may take a while to stop
-		std::thread([removed]() mutable { removed.reset(); }).detach();
+		// the last reference closes the session: off this thread, its statement may
+		// take a while to stop
+		std::thread([doomed = std::move(removed)]() mutable { doomed.reset(); }).detach();
 		return Message(MessageType::SUCCESS_RESPONSE);
 	}
 	case MessageType::CANCEL_REQUEST: {
@@ -419,9 +588,32 @@ Message Server::Dispatch(const std::string &body) {
 		}
 		session->AbortStatement("query was cancelled");
 		session->query_state = QueryState::CANCELLED;
+		std::lock_guard<std::mutex> guard(session->lock);
+		session->cache.reset();
 		return Message(MessageType::SUCCESS_RESPONSE);
 	}
-	case MessageType::ACKNOWLEDGEMENT:
+	case MessageType::ACKNOWLEDGEMENT: {
+		std::shared_ptr<ResultStream> cached;
+		{
+			std::lock_guard<std::mutex> guard(session->lock);
+			if (!session->cache) {
+				// nothing retained: acknowledging is a no-op
+				return Message(MessageType::SUCCESS_RESPONSE);
+			}
+			if (session->cache->uuid != request.query_uuid) {
+				return Message::Error("Attempted to acknowledge a different query with id '" +
+				                      request.query_uuid.ToString() + "' instead of '" +
+				                      session->cache->uuid.ToString() + "'");
+			}
+			cached = std::move(session->cache->stream);
+			session->cache.reset();
+		}
+		if (cached) {
+			std::lock_guard<std::mutex> guard(cached->lock);
+			cached->DropRetention();
+		}
+		return Message(MessageType::SUCCESS_RESPONSE);
+	}
 	case MessageType::HEARTBEAT_REQUEST:
 	default:
 		return Message(MessageType::SUCCESS_RESPONSE);
@@ -453,7 +645,7 @@ Message Server::HandleConnect(Message &request) {
 			}
 		}
 		if (!expired.empty()) {
-			std::thread([expired]() mutable { expired.clear(); }).detach();
+			std::thread([doomed = std::move(expired)]() mutable { doomed.clear(); }).detach();
 		}
 	}
 	auto connection_id = RandomToken();
@@ -492,15 +684,25 @@ Message Server::HandlePrepare(Session &session, Message &request) {
 
 	session.AbortStatement("superseded by a new query");
 	auto &config = session.connection.GetConfig();
+	// internal catalog traffic carries uuid 0: it must not displace the client's
+	// retained result
+	bool client_query = !request.query_uuid.IsZero();
 	auto stream = std::make_shared<ResultStream>();
+	stream->retain_all = client_query && InstanceBoolSetting(instance, "quack_enable_reconnects");
 	stream->budget_bytes =
 	    GetUBigintSetting(config, "quack_server_stream_buffer_bytes", QUACK_SERVER_STREAM_BUFFER_BYTES_DEFAULT);
 	auto target_batch_bytes = GetUBigintSetting(config, "quack_target_batch_bytes", QUACK_TARGET_BATCH_BYTES_DEFAULT);
 	{
 		std::lock_guard<std::mutex> guard(session.lock);
 		session.stream = stream;
+		if (client_query) {
+			// a new client query displaces the retained one, also when caching is off
+			// now
+			session.cache.reset();
+		}
 		session.query_uuid = request.query_uuid;
 		session.abort_error.reset();
+		session.client_streams.clear();
 		session.sql_query = request.sql_query;
 		session.query_state = QueryState::ACTIVE;
 		session.query_started_at_us = NowMicros();
@@ -532,11 +734,14 @@ Message Server::HandlePrepare(Session &session, Message &request) {
 		if (entry != stream->batches.end()) {
 			consumed++;
 			inline_rows += entry->second.rows;
-			stream->buffered_bytes -= entry->second.bytes;
-			for (auto &chunk : entry->second.chunks) {
-				response.chunks.push_back(std::move(chunk));
+			if (stream->retain_all) {
+				response.chunks.insert(response.chunks.end(), entry->second.chunks.begin(), entry->second.chunks.end());
+			} else {
+				for (auto &chunk : entry->second.chunks) {
+					response.chunks.push_back(std::move(chunk));
+				}
 			}
-			stream->batches.erase(entry);
+			stream->Release(entry);
 			stream->cv.notify_all();
 			continue;
 		}
@@ -551,6 +756,19 @@ Message Server::HandlePrepare(Session &session, Message &request) {
 	}
 	stream->prepare_batches = consumed;
 	response.needs_more_fetch = !(stream->finished && stream->produced == consumed) || stream->error.has_value();
+	bool retain = stream->retain_all;
+	guard.unlock();
+	if (retain) {
+		// made for every cached client query, also one without rows: it then
+		// reports 0, not "nothing cached"
+		{
+			std::lock_guard<std::mutex> session_guard(session.lock);
+			if (session.stream == stream) {
+				session.cache = ResultCache {request.query_uuid, stream, 0, std::chrono::steady_clock::now()};
+			}
+		}
+		SyncCache(session, *stream);
+	}
 	return response;
 }
 
@@ -577,32 +795,51 @@ Message Server::HandleFetch(Session &session, Message &request) {
 	auto dense_index = request.fetch_batch_index + stream->prepare_batches;
 	auto dense_ack = request.ack_index + stream->prepare_batches;
 	// the client has the batches up to the ack and does not ask for them again
-	for (auto it = stream->batches.begin(); it != stream->batches.end() && it->first <= dense_ack;) {
-		stream->buffered_bytes -= it->second.bytes;
-		it = stream->batches.erase(it);
+	while (!stream->batches.empty() && stream->batches.begin()->first <= dense_ack) {
+		stream->Release(stream->batches.begin());
 	}
 	stream->cv.notify_all();
+	Message response(MessageType::FETCH_RESPONSE);
+	auto retained = stream->retained.find(dense_index);
+	if (retained != stream->retained.end()) {
+		// a retry of a batch the cache keeps
+		response.chunks = retained->second.chunks;
+		response.batch_index = request.fetch_batch_index;
+		guard.unlock();
+		SyncCache(session, *stream);
+		return response;
+	}
 	stream->cv.wait(
 	    guard, [&] { return stream->batches.count(dense_index) || stream->finished || stream->error.has_value(); });
 	auto entry = stream->batches.find(dense_index);
-	Message response(MessageType::FETCH_RESPONSE);
 	if (entry != stream->batches.end()) {
 		// kept until acknowledged, so that a retry gets the same batch
 		response.chunks = entry->second.chunks;
 		response.batch_index = request.fetch_batch_index;
+		guard.unlock();
+		SyncCache(session, *stream);
 		return response;
 	}
 	if (stream->error) {
-		return *stream->error;
+		auto failure = *stream->error;
+		guard.unlock();
+		std::lock_guard<std::mutex> session_guard(session.lock);
+		if (session.cache && session.cache->stream == stream) {
+			session.cache.reset();
+		}
+		return failure;
 	}
 	session.query_state = QueryState::FINISHED;
 	response.total_batches = stream->produced - stream->prepare_batches;
+	guard.unlock();
+	SyncCache(session, *stream);
 	return response;
 }
 
 Message Server::HandleSendData(Session &session, Message &request) {
 	std::shared_ptr<ClientDataStream> stream;
 	std::shared_ptr<ResultStream> statement;
+	std::optional<Message> abort_error;
 	{
 		std::lock_guard<std::mutex> guard(session.lock);
 		auto entry = session.client_streams.find(request.stream_id);
@@ -610,9 +847,14 @@ Message Server::HandleSendData(Session &session, Message &request) {
 			stream = entry->second;
 		}
 		statement = session.stream;
+		abort_error = session.abort_error;
 	}
 	if (!stream) {
 		return Message::Error("No active data stream '" + request.stream_id + "'");
+	}
+	// the statement can fail before its scan sees the stream error
+	if (!statement && abort_error) {
+		return *abort_error;
 	}
 	if (statement) {
 		std::lock_guard<std::mutex> guard(statement->lock);

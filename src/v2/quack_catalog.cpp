@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <algorithm>
+#include <exception>
 #include <map>
 #include <random>
 #include <unordered_map>
@@ -99,9 +101,10 @@ public:
 		std::lock_guard<std::mutex> guard(lock);
 		if (!query_macro) {
 			// the query runs on the server as given
-			query_macro = std::make_unique<QuackMacro>(
-			    *this, "CREATE MACRO query(remote_sql_query) AS TABLE FROM quack_query_by_name(" +
-			               SqlString(database.GetName()) + ", remote_sql_query)");
+			query_macro =
+			    std::make_unique<QuackMacro>(*this, "CREATE MACRO query(remote_sql_query) AS TABLE FROM "
+			                                        "quack_query_by_name(" +
+			                                            SqlString(database.GetName()) + ", remote_sql_query)");
 		}
 		return query_macro.get();
 	}
@@ -141,7 +144,8 @@ private:
 	std::vector<std::unique_ptr<QuackView>> views;
 	std::mutex lock;
 	std::unique_ptr<QuackMacro> query_macro;
-	//! Entries created by this connection's DDL, kept alive until the database is detached
+	//! Entries created by this connection's DDL, kept alive until the database is
+	//! detached
 	std::vector<std::unique_ptr<VirtualCatalogEntry>> created;
 
 public:
@@ -159,12 +163,12 @@ void QuackTransaction::ForceStart(Context &context) {
 		return;
 	}
 	started = true;
-	database.GetConnection()->Query(context.GetFactory(), "BEGIN TRANSACTION");
+	database.GetConnection()->Query(context, "BEGIN TRANSACTION");
 }
 
 RemoteResult QuackTransaction::Query(Context &context, const std::string &sql) {
 	ForceStart(context);
-	return database.GetConnection()->Query(context.GetFactory(), sql);
+	return database.GetConnection()->Query(context, sql);
 }
 
 void QuackTransaction::Commit(Context &context) {
@@ -172,7 +176,7 @@ void QuackTransaction::Commit(Context &context) {
 	if (started && !finished) {
 		finished = true;
 		try {
-			database.GetConnection()->Query(context.GetFactory(), "COMMIT");
+			database.GetConnection()->Query(context, "COMMIT");
 		} catch (...) {
 			database.Invalidate();
 			throw;
@@ -186,7 +190,7 @@ void QuackTransaction::Rollback(Context &context) {
 		finished = true;
 		// the catalog this transaction saw may hold its undone DDL
 		database.Invalidate();
-		database.GetConnection()->Query(context.GetFactory(), "ROLLBACK");
+		database.GetConnection()->Query(context, "ROLLBACK");
 	}
 }
 
@@ -204,14 +208,17 @@ static QuackTransaction &Transaction(detail::VirtualCatalogInput &input) {
 //===--------------------------------------------------------------------===//
 // Inserts
 //===--------------------------------------------------------------------===//
-//! An insert streams its batches to the statement that reads them on the server. The engine's batches are taken in
-//! the order of their batch index: a batch waits until the batches before it were taken, and gets the next dense
-//! index of the stream then. Sender threads send the batches; a sink waits for them when too much is buffered.
+//! An insert streams its batches to the statement that reads them on the
+//! server. The engine's batches are taken in the order of their batch index: a
+//! batch waits until the batches before it were taken, and gets the next dense
+//! index of the stream then. Sender threads send the batches; a sink waits for
+//! them when too much is buffered.
 class QuackInsert final : public VirtualTableModification {
 public:
 	QuackInsert(Context &context, std::shared_ptr<ClientConnection> connection, std::string stream_id, QueryUuid uuid,
 	            bool ordered)
-	    : connection(std::move(connection)), stream_id(std::move(stream_id)), uuid(uuid), ordered(ordered) {
+	    : connection(std::move(connection)), stream_id(std::move(stream_id)), uuid(uuid), ordered(ordered),
+	      query_id(context.GetQueryId()) {
 		auto &config = context.GetConfig();
 		budget_bytes = GetUBigintSetting(config, "quack_rebalance_buffer_bytes", 64 * 1024 * 1024);
 		debug_drop_batch = GetUBigintSetting(config, "quack_debug_drop_batch", 0);
@@ -227,18 +234,26 @@ public:
 	}
 
 	void Sink(SinkInput &input) override {
+		FlushLogs(input.GetContext());
 		RethrowSendError();
 		auto batch = input.GetBatchIndex();
 		{
 			std::unique_lock<std::mutex> guard(lock);
-			bool needed = !ordered || !batch || batch->first <= batch->second;
+			if (ordered && batch) {
+				// a sink's minimum is that of its last batch change: the largest one any sink saw is the
+				// current one. What lies below it can go out, or a wait for the budget would never end.
+				observed_minimum = std::max(observed_minimum, batch->second);
+				ReleaseCompleteBatches(observed_minimum);
+			}
+			bool needed = !ordered || !batch || batch->first <= observed_minimum;
 			if (budget_bytes > 0 && buffered_bytes >= budget_bytes && !needed) {
-				// too much waits for the network: let the sends catch up before taking more
+				// too much waits for the network: let the sends catch up before taking
+				// more
 				guard.unlock();
 				input.AddTask([this] {
 					std::unique_lock<std::mutex> wait_guard(lock);
 					cv.wait_for(wait_guard, std::chrono::milliseconds(50),
-					            [&] { return buffered_bytes < budget_bytes || !send_error.empty(); });
+					            [&] { return buffered_bytes < budget_bytes || send_error; });
 				});
 				return;
 			}
@@ -254,13 +269,8 @@ public:
 			Enqueue(std::move(serialized));
 		} else {
 			pending[batch->first].push_back(std::move(serialized));
-			// every batch below the minimum is complete: they go out in their order
-			while (!pending.empty() && pending.begin()->first < batch->second) {
-				for (auto &entry : pending.begin()->second) {
-					Enqueue(std::move(entry));
-				}
-				pending.erase(pending.begin());
-			}
+			observed_minimum = std::max(observed_minimum, batch->second);
+			ReleaseCompleteBatches(observed_minimum);
 		}
 		cv.notify_all();
 	}
@@ -279,17 +289,17 @@ public:
 		cv.notify_all();
 		{
 			std::unique_lock<std::mutex> guard(lock);
-			cv.wait(guard, [&] { return (queue.empty() && in_flight == 0) || !send_error.empty(); });
+			cv.wait(guard, [&] { return (queue.empty() && in_flight == 0) || send_error; });
 		}
 		Stop();
+		FlushLogs(input.GetContext());
 		RethrowSendError();
 		Message terminal(MessageType::SEND_DATA_REQUEST);
 		terminal.stream_id = stream_id;
 		terminal.total_batches = next_index - 1;
-		connection->Request(std::move(terminal), nullptr);
-		auto &factory = input.GetContext().GetFactory();
+		connection->Request(std::move(terminal), &input.GetContext());
 		std::vector<DataChunk> chunks;
-		connection->FetchRemaining(factory, uuid, chunks);
+		connection->FetchRemaining(input.GetContext(), uuid, chunks);
 		idx_t count = 0;
 		for (auto &chunk : chunks) {
 			if (chunk.GetRowCount() > 0 && chunk.GetVectorCount() > 0) {
@@ -301,6 +311,40 @@ public:
 
 private:
 	static constexpr idx_t SENDER_COUNT = 4;
+	//! The largest minimum batch index a sink reported
+	idx_t observed_minimum = 0;
+
+	//! Writes the log rows of the sends, which the sender threads cannot write
+	//! without a context
+	void FlushLogs(Context &context) {
+		std::vector<RequestLogRecord> records;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			records = std::move(pending_logs);
+			pending_logs.clear();
+		}
+		if (records.empty() || !QuackLoggingEnabled(context.GetConfig())) {
+			return;
+		}
+		for (auto &record : records) {
+			WriteQuackLog(context, record);
+		}
+	}
+
+	//! Every batch below the minimum is complete: they go out in their order. Requires `lock`.
+	void ReleaseCompleteBatches(idx_t minimum) {
+		bool released = false;
+		while (!pending.empty() && pending.begin()->first < minimum) {
+			for (auto &entry : pending.begin()->second) {
+				Enqueue(std::move(entry));
+			}
+			pending.erase(pending.begin());
+			released = true;
+		}
+		if (released) {
+			cv.notify_all();
+		}
+	}
 
 	void Enqueue(std::string chunk) {
 		queue.emplace_back(next_index++, std::move(chunk));
@@ -308,8 +352,8 @@ private:
 
 	void RethrowSendError() {
 		std::lock_guard<std::mutex> guard(lock);
-		if (!send_error.empty()) {
-			throw IOException(send_error);
+		if (send_error) {
+			std::rethrow_exception(send_error);
 		}
 	}
 
@@ -339,7 +383,7 @@ private:
 			queue.pop_front();
 			in_flight++;
 			guard.unlock();
-			std::string error;
+			std::exception_ptr error;
 			try {
 				if (debug_send_delay_ms > 0) {
 					std::this_thread::sleep_for(std::chrono::milliseconds(random() % (debug_send_delay_ms + 1)));
@@ -349,17 +393,31 @@ private:
 						Message send(MessageType::SEND_DATA_REQUEST);
 						send.stream_id = stream_id;
 						send.batch_index = entry.first;
+						send.client_query_id = query_id;
 						send.chunks.push_back(entry.second);
-						connection->Request(std::move(send), nullptr);
+						RequestLogRecord record;
+						auto keep_log = [&]() {
+							if (record.message_type != MessageType::INVALID) {
+								std::lock_guard<std::mutex> log_guard(lock);
+								pending_logs.push_back(std::move(record));
+							}
+						};
+						try {
+							connection->Request(std::move(send), nullptr, &record);
+						} catch (...) {
+							keep_log();
+							throw;
+						}
+						keep_log();
 					}
 				}
-			} catch (std::exception &ex) {
-				error = ex.what();
+			} catch (...) {
+				error = std::current_exception();
 			}
 			guard.lock();
 			in_flight--;
 			buffered_bytes -= entry.second.size();
-			if (!error.empty() && send_error.empty()) {
+			if (error && !send_error) {
 				send_error = error;
 			}
 			cv.notify_all();
@@ -370,6 +428,7 @@ private:
 	std::string stream_id;
 	QueryUuid uuid;
 	bool ordered;
+	std::optional<idx_t> query_id;
 	idx_t budget_bytes;
 	uint64_t debug_drop_batch;
 	bool debug_duplicate_sends;
@@ -384,7 +443,10 @@ private:
 	idx_t in_flight = 0;
 	bool draining = false;
 	bool stopping = false;
-	std::string send_error;
+	//! The first failure of a send, rethrown with its type: the server answers
+	//! with the statement's error
+	std::exception_ptr send_error;
+	std::vector<RequestLogRecord> pending_logs;
 	std::vector<std::thread> senders;
 };
 
@@ -419,7 +481,7 @@ std::unique_ptr<VirtualTableModification> QuackTable::BeginModification(ModifyBe
 	prepare.sql_query = sql;
 	prepare.query_uuid = uuid;
 	prepare.inline_rows = 0;
-	auto response = database.GetConnection()->Request(std::move(prepare), &context.GetFactory());
+	auto response = database.GetConnection()->Request(std::move(prepare), &context);
 	input.SetMaxThreads(8);
 	return std::make_unique<QuackInsert>(context, database.GetConnection(), stream_id, response.query_uuid, ordered);
 }
@@ -539,7 +601,8 @@ static std::shared_ptr<ClientConnection> ConnectForAttach(VirtualCatalog::Attach
 	}
 	if (!fingerprint.empty()) {
 		if (!enable_ssl && disable_ssl) {
-			throw InvalidInputException("ssl_fingerprint pins the server's TLS certificate and cannot be combined "
+			throw InvalidInputException("ssl_fingerprint pins the server's TLS "
+			                            "certificate and cannot be combined "
 			                            "with disable_ssl");
 		}
 		enable_ssl = true;
@@ -563,10 +626,13 @@ QuackDatabase::QuackDatabase(VirtualCatalog::AttachInput &input)
     : VirtualDatabase(input), name(input.GetName()), connection(ConnectForAttach(input)) {
 	auto &context = input.GetContext();
 	scan_function = std::make_unique<VirtualScanFunction>(*this, CreateRemoteTableScan(context.GetFactory()));
+	// the quack: URI of the server, as duckdb_databases() shows it
+	input.SetPath(connection->Uri().Uri());
 	input.EnableQueryPushdown();
 	input.EnableStatementPushdown();
 	input.EnableConnect();
-	// the whole catalog loads up front, so a table that does not bind fails the ATTACH
+	// the whole catalog loads up front, so a table that does not bind fails the
+	// ATTACH
 	auto loaded_snapshot = Load(context);
 	std::lock_guard<std::mutex> guard(lock);
 	snapshot = loaded_snapshot;
@@ -595,14 +661,22 @@ void QuackDatabase::Invalidate() {
 }
 
 std::shared_ptr<CatalogSnapshot> QuackDatabase::GetSnapshot(Context &context) {
-	// a statement the server runs for this very connection cannot ask the server again: it waits for itself
+	// a statement the server runs for this very connection cannot ask the server
+	// again: it waits for itself
 	auto session = Server::CurrentSession();
 	bool own_connection = session && session->id == connection->ConnectionId();
 	std::unique_lock<std::mutex> guard(lock);
-	while (loaded_version != invalidated_version && !own_connection) {
+	while (loaded_version != invalidated_version) {
 		if (loading) {
-			// the loader's query may run in this very process and look at this database: it gets what is loaded
+			// the loader's query may run in this very process and look at this
+			// database: it gets what is loaded
 			break;
+		}
+		if (own_connection) {
+			throw InvalidInputException("A statement cannot route back through its own connection "
+			                            "(database " +
+			                            connection->Uri().Uri() +
+			                            " is attached through the connection this statement runs for)");
 		}
 		auto target = invalidated_version;
 		loading = true;
@@ -634,8 +708,9 @@ static std::string Text(const DataChunk &chunk, idx_t column, idx_t row) {
 std::shared_ptr<CatalogSnapshot> QuackDatabase::Load(Context &context) {
 	auto &factory = context.GetFactory();
 	auto result = std::make_shared<CatalogSnapshot>();
-	// the top-level schemas of the server's default catalog; nested schemas and other catalogs are not exposed
-	auto schemas = connection->Query(factory, "SELECT schema_name FROM duckdb_schemas() WHERE database_name = "
+	// the top-level schemas of the server's default catalog; nested schemas and
+	// other catalogs are not exposed
+	auto schemas = connection->Query(context, "SELECT schema_name FROM duckdb_schemas() WHERE database_name = "
 	                                          "current_database() AND parent_schema_oid IS NULL ORDER BY oid");
 	for (auto &chunk : schemas.chunks) {
 		for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
@@ -648,14 +723,16 @@ std::shared_ptr<CatalogSnapshot> QuackDatabase::Load(Context &context) {
 			result->schemas.push_back(std::move(schema));
 		}
 	}
-	auto top_level = std::string("schema_oid IN (SELECT oid FROM duckdb_schemas() WHERE parent_schema_oid IS NULL)");
-	auto relations = connection->Query(
-	    factory, "SELECT schema_name, table_name, 'table', sql FROM duckdb_tables() WHERE database_name = "
-	             "current_database() AND " +
-	                 top_level +
-	                 " UNION ALL SELECT schema_name, view_name, 'view', NULL FROM duckdb_views() WHERE database_name = "
-	                 "current_database() AND NOT internal AND " +
-	                 top_level);
+	auto top_level = std::string("schema_oid IN (SELECT oid FROM duckdb_schemas() WHERE "
+	                             "parent_schema_oid IS NULL)");
+	auto relations = connection->Query(context, "SELECT schema_name, table_name, 'table', sql FROM "
+	                                            "duckdb_tables() WHERE database_name = "
+	                                            "current_database() AND " +
+	                                                top_level +
+	                                                " UNION ALL SELECT schema_name, view_name, 'view', NULL "
+	                                                "FROM duckdb_views() WHERE database_name = "
+	                                                "current_database() AND NOT internal AND " +
+	                                                top_level);
 	struct Relation {
 		std::string schema;
 		std::string name;
@@ -671,7 +748,8 @@ std::shared_ptr<CatalogSnapshot> QuackDatabase::Load(Context &context) {
 			}
 			auto relation_name = Text(chunk, 1, row);
 			if (Text(chunk, 2, row) == "view") {
-				// the view runs on the server: its definition can refer to whatever the server has
+				// the view runs on the server: its definition can refer to whatever the
+				// server has
 				VirtualViewInfo info(relation_name, "FROM quack_query_by_name(" + SqlString(name) + ", " +
 				                                        SqlString("FROM " + RemoteName(schema_name, relation_name)) +
 				                                        ")");
@@ -684,18 +762,19 @@ std::shared_ptr<CatalogSnapshot> QuackDatabase::Load(Context &context) {
 	if (tables.empty()) {
 		return result;
 	}
-	// the exact types of every table, as DuckDB has them: one STRUCT of the row per table
+	// the exact types of every table, as DuckDB has them: one STRUCT of the row
+	// per table
 	std::string types_sql = "SELECT ";
 	for (idx_t i = 0; i < tables.size(); i++) {
 		types_sql += (i == 0 ? "" : ", ") + std::string("(SELECT __quack_row FROM ") +
 		             RemoteName(tables[i].schema, tables[i].name) + " AS __quack_row LIMIT 0) AS \"" +
 		             std::to_string(i) + "\"";
 	}
-	auto types = connection->Query(factory, types_sql + " LIMIT 0");
+	auto types = connection->Query(context, types_sql + " LIMIT 0");
 	// defaults, NOT NULL and constraints
-	auto columns = connection->Query(
-	    factory, "SELECT schema_name, table_name, column_name, column_default, is_nullable FROM duckdb_columns() "
-	             "WHERE database_name = current_database()");
+	auto columns = connection->Query(context, "SELECT schema_name, table_name, column_name, column_default, "
+	                                          "is_nullable FROM duckdb_columns() "
+	                                          "WHERE database_name = current_database()");
 	std::map<std::pair<std::string, std::string>, std::map<std::string, std::pair<std::string, bool>>> column_info;
 	for (auto &chunk : columns.chunks) {
 		for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
@@ -704,9 +783,10 @@ std::shared_ptr<CatalogSnapshot> QuackDatabase::Load(Context &context) {
 			    Text(chunk, 3, row), !nullable.IsNull() && !nullable.Get<bool>()};
 		}
 	}
-	auto constraints = connection->Query(
-	    factory, "SELECT schema_name, table_name, constraint_text FROM duckdb_constraints() WHERE database_name = "
-	             "current_database() AND constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'CHECK')");
+	auto constraints = connection->Query(context, "SELECT schema_name, table_name, constraint_text FROM "
+	                                              "duckdb_constraints() WHERE database_name = "
+	                                              "current_database() AND constraint_type IN ('PRIMARY KEY', "
+	                                              "'UNIQUE', 'CHECK')");
 	std::map<std::pair<std::string, std::string>, std::vector<std::string>> table_constraints;
 	for (auto &chunk : constraints.chunks) {
 		for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
@@ -730,7 +810,8 @@ std::shared_ptr<CatalogSnapshot> QuackDatabase::Load(Context &context) {
 				info.SetColumnNotNull(c);
 			}
 			if (!entry->second.first.empty()) {
-				// the server evaluates the default: it may call what only the server has
+				// the server evaluates the default: it may call what only the server
+				// has
 				info.SetColumnValue(c, VirtualTableInfo::ColumnValue::REMOTE_DEFAULT);
 			}
 		}
@@ -744,9 +825,12 @@ std::shared_ptr<CatalogSnapshot> QuackDatabase::Load(Context &context) {
 		} catch (std::exception &ex) {
 			throw BinderException("Failed to bind remote table " + relation.schema + "." + relation.name +
 			                      " while attaching quack catalog \"" + name + "\": " + ex.what() +
-			                      "\nQuack ATTACH requires all remote table definitions to bind on the client.\n"
-			                      "For Iceberg tables listed with UNKNOWN column types, attach the Iceberg catalog "
-			                      "on the server with TABLE_RESOLUTION 'eager'.\nAlternatively, use quack_query() to "
+			                      "\nQuack ATTACH requires all remote table "
+			                      "definitions to bind on the client.\n"
+			                      "For Iceberg tables listed with UNKNOWN column "
+			                      "types, attach the Iceberg catalog "
+			                      "on the server with TABLE_RESOLUTION "
+			                      "'eager'.\nAlternatively, use quack_query() to "
 			                      "run SQL on the server without ATTACH.\nSQL: " +
 			                      relation.sql);
 		}
@@ -804,7 +888,8 @@ void QuackDatabase::PushdownQuery(QueryPushdownInput &input) {
 	input.SetFunctionName("quack_query_by_name");
 	input.AddArgument(Value::Create(factory, varchar_t(name)));
 	input.AddArgument(Value::Create(factory, varchar_t(std::string(input.GetSQL()))));
-	// CONNECT forwards the statements verbatim: a BEGIN among them must not land in a transaction of ours
+	// CONNECT forwards the statements verbatim: a BEGIN among them must not land
+	// in a transaction of ours
 	input.AddNamedArgument("use_transaction", Value::Create(factory, kind != QueryPushdownInput::Kind::CONNECT));
 	if (kind == QueryPushdownInput::Kind::STATEMENT) {
 		// the statement changes the catalog of the server
@@ -828,7 +913,10 @@ void ClearQuackCaches(Context &context) {
 	for (auto &name : names) {
 		auto database = VirtualCatalog::FindDatabase(context, QUACK_CATALOG_TYPE, name);
 		if (database) {
-			database->Cast<QuackDatabase>().Invalidate();
+			// reloads now, as the original does, so that the servers see a request
+			auto &quack = database->Cast<QuackDatabase>();
+			quack.Invalidate();
+			quack.GetSnapshot(context);
 		}
 	}
 }

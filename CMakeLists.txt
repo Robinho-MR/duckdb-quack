@@ -28,6 +28,7 @@ set(QUACK_EXTENSION_FILES
     src/v2/quack_extension.cpp
     src/v2/quack_functions.cpp
     src/v2/quack_http.cpp
+    src/v2/quack_log.cpp
     src/v2/quack_server.cpp
     src/v2/quack_uri.cpp
     src/v2/quack_wire.cpp)

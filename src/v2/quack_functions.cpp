@@ -5,8 +5,8 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
-#include <chrono>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <deque>
 #include <set>
@@ -152,7 +152,8 @@ std::optional<std::string> GetSecretEndpoint(const Secret &secret) {
 	return endpoint->Uri();
 }
 
-//! The value of a named argument, or none when it is NULL (the default of every option)
+//! The value of a named argument, or none when it is NULL (the default of every
+//! option)
 static std::optional<Value> NamedArg(FunctionBindInput &input, const std::string &name) {
 	auto index = input.FindArg(name);
 	if (!index) {
@@ -211,14 +212,39 @@ struct RemoteScanGlobal {
 	bool more = false;
 	QueryUuid uuid;
 	uint64_t next_batch = 1;
+	//! Whether to acknowledge the result once it was read, so that the server can
+	//! drop its cache of it
+	bool acknowledge = false;
+	bool acknowledged = false;
 };
+
+//! Tells the server the client has the whole result. Best effort: the query has
+//! its rows already.
+static void Acknowledge(Context &context, RemoteScanGlobal &global) {
+	if (!global.acknowledge || global.acknowledged || global.uuid.IsZero()) {
+		return;
+	}
+	global.acknowledged = true;
+	try {
+		Message ack(MessageType::ACKNOWLEDGEMENT);
+		ack.query_uuid = global.uuid;
+		global.connection->Request(std::move(ack), &context);
+	} catch (std::exception &ex) {
+		try {
+			context.Log(LogLevel::LOG_WARNING, std::string("Quack: acknowledgement failed and was ignored "
+			                                               "(query already completed): ") +
+			                                       ex.what());
+		} catch (...) {
+		}
+	}
+}
 
 static void PrepareInto(Context &context, ClientConnection &connection, const std::string &sql,
                         RemoteScanGlobal &global) {
 	Message prepare(MessageType::PREPARE_REQUEST);
 	prepare.sql_query = sql;
 	prepare.query_uuid = QueryUuid::Random();
-	auto response = connection.Request(std::move(prepare), &context.GetFactory());
+	auto response = connection.Request(std::move(prepare), &context);
 	for (auto &chunk : response.received_chunks) {
 		global.chunks.push_back(std::move(chunk));
 	}
@@ -231,6 +257,7 @@ void RemoteScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	auto &context = input.GetContext();
 	auto global = std::make_unique<RemoteScanGlobal>();
 	global->connection = bind.connection;
+	global->acknowledge = GetBoolSetting(context.GetConfig(), "quack_enable_reconnects", false);
 	if (!bind.remote_table.empty()) {
 		// an attached table: read only the columns the query needs
 		std::string select;
@@ -278,7 +305,7 @@ void RemoteScanExec(TableFunction::ExecInput &input) {
 		fetch.query_uuid = global.uuid;
 		fetch.fetch_batch_index = global.next_batch;
 		fetch.ack_index = global.next_batch - 1;
-		auto response = global.connection->Request(std::move(fetch), &context.GetFactory());
+		auto response = global.connection->Request(std::move(fetch), &context);
 		global.next_batch++;
 		if (response.received_chunks.empty()) {
 			global.more = false;
@@ -290,10 +317,15 @@ void RemoteScanExec(TableFunction::ExecInput &input) {
 	}
 	if (global.chunks.empty()) {
 		global.current.reset();
+		Acknowledge(context, global);
 		return;
 	}
 	global.current = std::move(global.chunks.front());
 	global.chunks.pop_front();
+	if (global.chunks.empty() && !global.more) {
+		// a LIMIT may not ask for more after the last chunk
+		Acknowledge(context, global);
+	}
 	auto &chunk = *global.current;
 	auto output = input.GetOutputChunk();
 	auto count = std::min(output.GetVectorCount(), chunk.GetVectorCount());
@@ -324,9 +356,10 @@ static void BindRemoteQuery(TableFunction::BindInput &input, std::shared_ptr<Cli
 	Message prepare(MessageType::PREPARE_REQUEST);
 	prepare.sql_query = sql;
 	prepare.query_uuid = QueryUuid::Random();
-	auto response = bind.connection->Request(std::move(prepare), &context.GetFactory());
+	auto response = bind.connection->Request(std::move(prepare), &context);
 	if (refresh_catalog && database) {
-		// the server ran the statement when it prepared it: the catalog may have changed
+		// the server ran the statement when it prepared it: the catalog may have
+		// changed
 		database->Invalidate();
 	}
 	auto types = DecodeTypes(response);
@@ -353,7 +386,8 @@ static void QuackQueryBind(TableFunction::BindInput &input) {
 	auto fingerprint = NamedArg(input, "ssl_fingerprint");
 	if (fingerprint) {
 		if (!enable_ssl && disable_ssl) {
-			throw InvalidInputException("ssl_fingerprint pins the server's TLS certificate and cannot be combined "
+			throw InvalidInputException("ssl_fingerprint pins the server's TLS "
+			                            "certificate and cannot be combined "
 			                            "with disable_ssl");
 		}
 		enable_ssl = true;
@@ -405,13 +439,15 @@ struct ClientScanGlobal {
 static void ClientScanBind(TableFunction::BindInput &input) {
 	auto session = Server::CurrentSession();
 	if (!session) {
-		throw InvalidInputException("scan_data_from_quack_client reads the rows a Quack client sends with a "
-		                            "statement, and can only run for a Quack client");
+		throw InvalidInputException("scan_data_from_quack_client is an internal "
+		                            "function driven by the quack server");
 	}
 	auto stream_id = RequireString(input, 0, "scan_data_from_quack_client stream id cannot be NULL");
 	auto prototype = input.GetArgType(1);
 	if (prototype.GetTypeId() != LogicalTypeId::STRUCT) {
-		throw BinderException("scan_data_from_quack_client expects a STRUCT prototype of the rows");
+		throw InvalidInputException("scan_data_from_quack_client: the second argument must be a STRUCT "
+		                            "prototype, for example "
+		                            "NULL::STRUCT(a INTEGER)");
 	}
 	for (idx_t i = 0; i < prototype.GetStructChildCount(); i++) {
 		input.AddResultColumn(std::string(prototype.GetStructChildName(i)), prototype.GetStructChildType(i));
@@ -509,16 +545,21 @@ static void SizeOutput(DataChunk &output, idx_t rows) {
 	}
 }
 
+//! The default of quack_serve's listen_uri: an omitted argument listens on quack:localhost, a NULL one is an error
+static constexpr const char *SERVE_DEFAULT_URI_SENTINEL = "\x01quack_serve default";
+
 static void ServeBind(TableFunction::BindInput &input) {
 	auto &context = input.GetContext();
 	auto uri_arg = input.GetConstantArgument(0);
-	bool explicit_uri = !uri_arg.IsNull();
-	std::string listen_uri = "quack:localhost";
-	if (explicit_uri) {
-		listen_uri = uri_arg.ToText();
-		if (listen_uri.empty()) {
-			throw InvalidInputException("Invalid listen string specified");
-		}
+	if (uri_arg.IsNull()) {
+		throw InvalidInputException("Invalid listen string specified");
+	}
+	std::string listen_uri = uri_arg.ToText();
+	bool explicit_uri = listen_uri != SERVE_DEFAULT_URI_SENTINEL;
+	if (!explicit_uri) {
+		listen_uri = "quack:localhost";
+	} else if (listen_uri.empty()) {
+		throw InvalidInputException("Invalid listen string specified");
 	}
 	auto allow_other = NamedArg(input, "allow_other_hostname");
 	auto token = NamedArg(input, "token");
@@ -549,9 +590,10 @@ static void ServeBind(TableFunction::BindInput &input) {
 	}
 	bind.uri = QuackUri(listen_uri, enable_ssl);
 	if (!(allow_other && allow_other->Get<bool>()) && !bind.uri.IsLocal()) {
-		throw InvalidInputException(
-		    "Only localhost is allowed as a Quack RPC hostname by default, set allow_other_hostname=true to override. "
-		    "We strongly recommend reverse-proxying the Quack RPC when making it publicly available.");
+		throw InvalidInputException("Only localhost is allowed as a Quack RPC hostname by default, set "
+		                            "allow_other_hostname=true to override. "
+		                            "We strongly recommend reverse-proxying the Quack RPC when making it "
+		                            "publicly available.");
 	}
 	auto cert = NamedArg(input, "ssl_cert_file");
 	auto key = NamedArg(input, "ssl_key_file");
@@ -670,8 +712,10 @@ static void StopExec(TableFunction::ExecInput &input) {
 	auto output = input.GetOutputChunk();
 	if (server) {
 		server->StopAccepting();
-		// the server may be stopped from one of its own requests: destroy it off this thread
-		std::thread([server]() mutable { server.reset(); }).detach();
+		// the server may be stopped from one of its own requests, whose response
+		// its teardown waits for: destroy it off this thread, which must not keep a
+		// reference
+		std::thread([doomed = std::move(server)]() mutable { doomed.reset(); }).detach();
 		output.GetVector(0).AssignString(0, "Stopped listening on " + bind.uri.Uri());
 	} else {
 		output.GetVector(0).AssignString(0, "No server found listening on " + bind.uri.Uri());
@@ -842,7 +886,11 @@ static void ActiveConnectionsExec(TableFunction::ExecInput &input) {
 			} else {
 				output.GetVector(4).AssignString(row, snapshot.client_id_hash);
 			}
-			output.GetVector(5).SetNull(row);
+			if (snapshot.cached_rows) {
+				output.GetVector(5).SetValue(row, Value::Create(factory, int64_t(*snapshot.cached_rows)));
+			} else {
+				output.GetVector(5).SetNull(row);
+			}
 			if (snapshot.query_state == QueryState::IDLE) {
 				output.GetVector(6).SetNull(row);
 			} else {
@@ -864,7 +912,7 @@ static void CancelBind(TableFunction::BindInput &input) {
 	auto &context = input.GetContext();
 	auto &database = QuackDatabase::Get(context, name);
 	Message cancel(MessageType::CANCEL_REQUEST, target);
-	database.GetConnection()->Request(std::move(cancel), nullptr);
+	database.GetConnection()->Request(std::move(cancel), &context);
 	auto &factory = context.GetFactory();
 	input.AddResultColumn("connection_id", factory.ParseType("VARCHAR"));
 	input.AddResultColumn("cancelled", factory.ParseType("BOOLEAN"));
@@ -1075,7 +1123,8 @@ void RegisterQuackFunctions(Extension &extension, Factory &factory, const std::s
 	serve.SetName("quack_serve").SetBindCallback(ServeBind).SetInitGlobalCallback(OnceInit).SetExecCallback(ServeExec);
 	serve.SetUserData<QuackStateRef>(QuackStateRef {state});
 	serve.GetSignature()
-	    .AddParameter("listen_uri", varchar, null_varchar, FunctionParameterKind::STANDARD)
+	    .AddParameter("listen_uri", varchar, Value::Create(factory, varchar_t(SERVE_DEFAULT_URI_SENTINEL)),
+	                  FunctionParameterKind::STANDARD)
 	    .AddParameter("disable_ssl", boolean, null_boolean, named)
 	    .AddParameter("ssl_cert_file", varchar, null_varchar, named)
 	    .AddParameter("ssl_key_file", varchar, null_varchar, named)
@@ -1170,8 +1219,8 @@ void RegisterQuackFunctions(Extension &extension, Factory &factory, const std::s
 	uri_parser.GetSignature()
 	    .AddParameter("uri", varchar)
 	    .AddParameter("ssl", boolean)
-	    .SetReturnType(
-	        factory.ParseType("STRUCT(host VARCHAR, port USMALLINT, ipv6 BOOLEAN, ssl BOOLEAN, url VARCHAR)"));
+	    .SetReturnType(factory.ParseType("STRUCT(host VARCHAR, port USMALLINT, ipv6 "
+	                                     "BOOLEAN, ssl BOOLEAN, url VARCHAR)"));
 	extension.Register(uri_parser);
 
 	auto secret = SecretFunction::Create(factory);
@@ -1195,39 +1244,50 @@ void RegisterQuackFunctions(Extension &extension, Factory &factory, const std::s
 	AddOption(extension, factory, "quack_authorization_function", "VARCHAR", text("quack_nop_authorization"),
 	          "Name of a callback function for authorization", true);
 	AddOption(extension, factory, "quack_prepare_inline_rows", "UBIGINT", u64(QUACK_PREPARE_INLINE_ROWS_DEFAULT),
-	          "Rows returned inline in the PREPARE response before the remainder is left to FETCH; drains whole "
+	          "Rows returned inline in the PREPARE response before the remainder "
+	          "is left to FETCH; drains whole "
 	          "batches, so it may overshoot to a batch boundary",
 	          true);
 	AddOption(extension, factory, "quack_fetch_read_ahead", "UBIGINT", u64(0),
-	          "FETCH requests kept in flight ahead of the scan (0 = number of async threads). This port fetches "
+	          "FETCH requests kept in flight ahead of the scan (0 = number of "
+	          "async threads). This port fetches "
 	          "sequentially and ignores it");
 	AddOption(extension, factory, "quack_target_batch_bytes", "UBIGINT", u64(QUACK_TARGET_BATCH_BYTES_DEFAULT),
-	          "Target in-memory size of one batch (one wire message payload); batches are cut when they reach "
+	          "Target in-memory size of one batch (one wire message payload); "
+	          "batches are cut when they reach "
 	          "this size");
 	AddOption(extension, factory, "quack_rebalance_buffer_bytes", "UBIGINT", u64(64 * 1024 * 1024),
-	          "Bytes an insert buffers before it waits for its sends to catch up (0 = unlimited)");
+	          "Bytes an insert buffers before it waits for its sends to catch up "
+	          "(0 = unlimited)");
 	AddOption(extension, factory, "quack_debug_duplicate_sends", "UBIGINT", u64(0),
-	          "DEBUG SETTING: send every SEND_DATA batch two times, imitating a transport retry");
+	          "DEBUG SETTING: send every SEND_DATA batch two times, imitating a "
+	          "transport retry");
 	AddOption(extension, factory, "quack_debug_drop_batch", "UBIGINT", u64(0),
-	          "DEBUG SETTING: do not send the SEND_DATA batch with this dense index (0 = off)");
+	          "DEBUG SETTING: do not send the SEND_DATA batch with this dense "
+	          "index (0 = off)");
 	AddOption(extension, factory, "quack_debug_send_delay_ms", "UBIGINT", u64(0),
-	          "DEBUG SETTING: max random delay in ms before a SEND_DATA request goes out");
+	          "DEBUG SETTING: max random delay in ms before a SEND_DATA request "
+	          "goes out");
 	AddOption(extension, factory, "quack_debug_fetch_delay_ms", "UBIGINT", u64(0),
 	          "DEBUG SETTING: unused by this port");
 	AddOption(extension, factory, "quack_debug_emit_delay_ms", "UBIGINT", u64(0), "DEBUG SETTING: unused by this port");
 	AddOption(extension, factory, "quack_server_stream_buffer_bytes", "UBIGINT",
 	          u64(QUACK_SERVER_STREAM_BUFFER_BYTES_DEFAULT),
-	          "Server-side per-stream byte budget: FETCH counts serialized payload bytes, INSERT counts decoded "
+	          "Server-side per-stream byte budget: FETCH counts serialized "
+	          "payload bytes, INSERT counts decoded "
 	          "chunks; 0 disables the limit",
 	          true);
 	AddOption(extension, factory, "quack_server_max_connections", "UBIGINT", u64(1024),
-	          "Maximum concurrent connections the RPC server accepts; beyond this new connections are refused", true);
+	          "Maximum concurrent connections the RPC server accepts; beyond "
+	          "this new connections are refused",
+	          true);
 	AddOption(extension, factory, "quack_server_keep_alive_timeout", "UBIGINT", u64(300),
 	          "Seconds an idle keep-alive connection is kept open by the RPC server", true);
 	const char *env_client_id = std::getenv("QUACK_CLIENT_ID");
 	AddOption(extension, factory, "quack_default_client_id", "VARCHAR",
 	          text(env_client_id ? std::string(env_client_id) : RandomToken()),
-	          "client_id used when ATTACH / quack_query omit one; precomputed at load from $QUACK_CLIENT_ID "
+	          "client_id used when ATTACH / quack_query omit one; precomputed at load "
+	          "from $QUACK_CLIENT_ID "
 	          "(empty opts out) or a random per-instance id. Set to '' to opt out.",
 	          true);
 	{
@@ -1235,17 +1295,20 @@ void RegisterQuackFunctions(Extension &extension, Factory &factory, const std::s
 		option.SetName("quack_default_heartbeat_timeout")
 		    .SetType(ubigint)
 		    .SetDefaultValue(u64(60))
-		    .SetDescription("Heartbeat lease timeout in seconds requested by clients when ATTACH / quack_query "
+		    .SetDescription("Heartbeat lease timeout in seconds requested by "
+		                    "clients when ATTACH / quack_query "
 		                    "omit heartbeat_timeout")
 		    .SetUpdateCallback(ValidateHeartbeatSetting);
 		extension.Register(option);
 	}
 	AddOption(extension, factory, "quack_enable_reconnects", "BOOLEAN", Value::Create(factory, false),
-	          "Enable reconnect support. This port has no result cache and ignores it", true);
+	          "Enable reconnect support (clients acknowledge results, the server "
+	          "caches the last result until acknowledged)",
+	          true);
 	AddOption(extension, factory, "quack_cache_max_rows", "UBIGINT", u64(100000),
-	          "Maximum rows the server retains in the result cache. This port has no result cache", true);
+	          "Maximum rows the server retains in the result cache (0 = unlimited)", true);
 	AddOption(extension, factory, "quack_result_ttl", "UBIGINT", u64(3600),
-	          "Seconds an idle cached result is kept. This port has no result cache", true);
+	          "Seconds an idle cached result is kept before it is dropped (0 = never)", true);
 	auto now_us =
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
 	        .count();

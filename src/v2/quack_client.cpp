@@ -78,7 +78,8 @@ std::shared_ptr<ClientConnection> ClientConnection::Connect(Context &context, Qu
                                                             std::string client_id, idx_t heartbeat_timeout_seconds) {
 	ValidateClientId(client_id);
 	ValidateHeartbeatTimeout(heartbeat_timeout_seconds);
-	// the secret scoped to the endpoint supplies what the caller did not: the token and the pinned certificate
+	// the secret scoped to the endpoint supplies what the caller did not: the
+	// token and the pinned certificate
 	auto secret = FindQuackSecret(context, std::nullopt, uri.CanonicalUri(), false);
 	if (secret) {
 		if (token.empty()) {
@@ -102,7 +103,21 @@ std::shared_ptr<ClientConnection> ClientConnection::Connect(Context &context, Qu
 	request.min_supported_quack_version = QUACK_VERSION;
 	request.max_supported_quack_version = QUACK_VERSION;
 	request.client_platform = "duckdb-cxx";
+	auto start = QuackNowMillis();
 	auto response = DecodeMessage(transport.Post(EncodeMessage(request)), nullptr);
+	if (QuackLoggingEnabled(context.GetConfig())) {
+		RequestLogRecord record;
+		record.message_type = request.type;
+		record.client_query_id = context.GetQueryId();
+		record.server = uri.Http();
+		record.duration_ms = QuackNowMillis() - start;
+		record.response_type = response.type;
+		record.connection_id = response.connection_id;
+		if (response.type == MessageType::ERROR_RESPONSE) {
+			record.error = response.error_message;
+		}
+		WriteQuackLog(context, record);
+	}
 	if (response.type == MessageType::ERROR_RESPONSE) {
 		ThrowRemoteError(response);
 	}
@@ -115,15 +130,16 @@ std::shared_ptr<ClientConnection> ClientConnection::Connect(Context &context, Qu
 		                  ", client supports " + std::to_string(QUACK_VERSION));
 	}
 	ValidateHeartbeatTimeout(response.heartbeat_timeout_seconds);
-	auto connection = std::make_shared<ClientConnection>(uri, response.connection_id,
-	                                                     response.heartbeat_timeout_seconds, std::move(headers));
+	auto connection = std::make_shared<ClientConnection>(
+	    uri, response.connection_id, response.heartbeat_timeout_seconds, std::move(headers), context.GetInstanceRef());
 	return connection;
 }
 
 ClientConnection::ClientConnection(QuackUri uri_p, std::string connection_id_p, idx_t heartbeat_timeout_seconds_p,
-                                   std::vector<std::pair<std::string, std::string>> headers_p)
+                                   std::vector<std::pair<std::string, std::string>> headers_p, InstanceRef instance_p)
     : uri(std::move(uri_p)), connection_id(std::move(connection_id_p)),
-      heartbeat_timeout_seconds(heartbeat_timeout_seconds_p), headers(std::move(headers_p)) {
+      heartbeat_timeout_seconds(heartbeat_timeout_seconds_p), headers(std::move(headers_p)),
+      instance(std::move(instance_p)) {
 	heartbeat_thread = std::thread([this] { HeartbeatLoop(); });
 }
 
@@ -140,7 +156,26 @@ ClientConnection::~ClientConnection() {
 		auto transport = TakeTransport();
 		transport->PrepareTeardownRequest();
 		Message disconnect(MessageType::DISCONNECT_MESSAGE, connection_id);
-		transport->Post(EncodeMessage(disconnect));
+		auto start = QuackNowMillis();
+		auto http_start = QuackEpochMicros();
+		auto body = EncodeMessage(disconnect);
+		auto response_body = transport->Post(body);
+		// logged like any request without a query, as the original does
+		RequestLogRecord record;
+		record.message_type = disconnect.type;
+		record.connection_id = connection_id;
+		record.server = uri.Http();
+		record.http_sent = true;
+		record.http_start_micros = http_start;
+		record.http_duration_us = QuackEpochMicros() - http_start;
+		record.http_body_length = body.size();
+		auto response = DecodeMessage(response_body, nullptr);
+		record.duration_ms = QuackNowMillis() - start;
+		record.response_type = response.type;
+		if (response.type == MessageType::ERROR_RESPONSE) {
+			record.error = response.error_message;
+		}
+		LogWithoutContext(record);
 	} catch (...) {
 	}
 }
@@ -185,27 +220,77 @@ void ClientConnection::StoreTransport(std::unique_ptr<HttpTransport> transport) 
 	}
 }
 
-Message ClientConnection::Request(Message request, Factory *factory) {
+void ClientConnection::LogWithoutContext(const RequestLogRecord &record) {
+	try {
+		if (!QuackLoggingEnabled(instance)) {
+			return;
+		}
+		// only for the factory: the row goes to the database scope, with the
+		// current log configuration
+		auto connection = instance.Connect();
+		WriteQuackLog(instance, connection.GetFactory(), record);
+	} catch (...) {
+	}
+}
+
+Message ClientConnection::Request(Message request, Context *context, RequestLogRecord *deferred_log) {
+	auto factory = context ? &context->GetFactory() : nullptr;
 	if (server_invalidated) {
 		throw InvalidInputException("The Quack server at " + uri.Uri() +
-		                            " invalidated its database, so this attached database is gone with it. The "
-		                            "server has to be restarted; DETACH and ATTACH again to use it afterwards.");
+		                            " invalidated its database, so this attached "
+		                            "database is gone with it. The "
+		                            "server has to be restarted; DETACH and ATTACH "
+		                            "again to use it afterwards.");
 	}
 	if (request.connection_id.empty()) {
 		// a CANCEL can name another session of the server
 		request.connection_id = connection_id;
-		// an in-process server running a statement for this connection would supersede itself
+		// an in-process server running a statement for this connection would
+		// supersede itself
 		auto session = Server::CurrentSession();
 		if (session && session->id == connection_id) {
-			throw InvalidInputException("A statement cannot route back through its own connection (database " +
+			throw InvalidInputException("A statement cannot route back through its own connection "
+			                            "(database " +
 			                            uri.Uri() + " is attached through the connection this statement runs for)");
 		}
 	}
+	if (context && !request.client_query_id) {
+		// the server's log rows name the query of this client they were made for
+		request.client_query_id = context->GetQueryId();
+	}
+	bool should_log = deferred_log || !context || QuackLoggingEnabled(context->GetConfig());
+	auto start = should_log ? QuackNowMillis() : 0;
+	auto http_start = should_log ? QuackEpochMicros() : 0;
 	auto body = EncodeMessage(request);
 	auto transport = TakeTransport();
 	auto response_body = transport->Post(body);
+	auto http_duration_us = should_log ? QuackEpochMicros() - http_start : 0;
 	StoreTransport(std::move(transport));
 	auto response = DecodeMessage(response_body, factory);
+	if (should_log) {
+		RequestLogRecord record;
+		record.message_type = request.type;
+		record.connection_id = request.connection_id;
+		record.client_query_id = request.client_query_id;
+		record.query = request.sql_query;
+		record.server = uri.Http();
+		record.duration_ms = QuackNowMillis() - start;
+		record.response_type = response.type;
+		if (response.type == MessageType::ERROR_RESPONSE) {
+			record.error = response.error_message;
+		}
+		record.http_sent = true;
+		record.http_start_micros = http_start;
+		record.http_duration_us = http_duration_us;
+		record.http_body_length = body.size();
+		if (deferred_log) {
+			*deferred_log = std::move(record);
+		} else if (context) {
+			WriteQuackLog(*context, record);
+		} else {
+			LogWithoutContext(record);
+		}
+	}
 	if (response.type == MessageType::ERROR_RESPONSE) {
 		if (response.must_invalidate) {
 			server_invalidated = true;
@@ -215,13 +300,13 @@ Message ClientConnection::Request(Message request, Factory *factory) {
 	return response;
 }
 
-void ClientConnection::FetchRemaining(Factory &factory, const QueryUuid &uuid, std::vector<DataChunk> &result) {
+void ClientConnection::FetchRemaining(Context &context, const QueryUuid &uuid, std::vector<DataChunk> &result) {
 	for (uint64_t batch_index = 1;; batch_index++) {
 		Message fetch(MessageType::FETCH_REQUEST);
 		fetch.query_uuid = uuid;
 		fetch.fetch_batch_index = batch_index;
 		fetch.ack_index = batch_index - 1;
-		auto response = Request(std::move(fetch), &factory);
+		auto response = Request(std::move(fetch), &context);
 		if (response.received_chunks.empty()) {
 			return;
 		}
@@ -231,17 +316,17 @@ void ClientConnection::FetchRemaining(Factory &factory, const QueryUuid &uuid, s
 	}
 }
 
-RemoteResult ClientConnection::Query(Factory &factory, const std::string &sql, QueryUuid uuid) {
+RemoteResult ClientConnection::Query(Context &context, const std::string &sql, QueryUuid uuid) {
 	Message prepare(MessageType::PREPARE_REQUEST);
 	prepare.sql_query = sql;
 	prepare.query_uuid = uuid;
-	auto response = Request(std::move(prepare), &factory);
+	auto response = Request(std::move(prepare), &context);
 	RemoteResult result;
 	result.types = DecodeTypes(response);
 	result.names = response.result_names;
 	result.chunks = std::move(response.received_chunks);
 	if (response.needs_more_fetch) {
-		FetchRemaining(factory, response.query_uuid, result.chunks);
+		FetchRemaining(context, response.query_uuid, result.chunks);
 	}
 	return result;
 }
