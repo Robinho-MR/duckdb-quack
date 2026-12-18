@@ -4,8 +4,6 @@
 
 require quack
 
-require httpfs
-
 test-env QUACK_SERVER quack:localhost
 
 # Server with a hard cap of 2 concurrent connections and a 1-second keep-alive, so both limits

@@ -4,8 +4,6 @@
 
 require quack
 
-require httpfs
-
 query IIIII
 select unnest(quack_uri_parser('quack:localhost', true));
 ----

@@ -4,8 +4,6 @@
 
 require quack
 
-require httpfs
-
 # empty initially
 query I quack_db:quack_server_con
 SELECT count(*) FROM quack_server_list();
