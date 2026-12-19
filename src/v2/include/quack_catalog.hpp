@@ -12,7 +12,8 @@ namespace quack {
 class QuackDatabase;
 struct CatalogSnapshot;
 
-//! The transaction of a DuckDB transaction on the server: begun on the first statement that needs it
+//! The transaction of a DuckDB transaction on the server: begun on the first
+//! statement that needs it
 class QuackTransaction final : public duckdb::cxx::VirtualCatalogTransaction {
 public:
 	explicit QuackTransaction(QuackDatabase &database) : database(database) {
@@ -53,7 +54,8 @@ public:
 	const std::shared_ptr<ClientConnection> &GetConnection() const {
 		return connection;
 	}
-	//! The snapshot of the server's catalog, loaded again after it was invalidated
+	//! The snapshot of the server's catalog, loaded again after it was
+	//! invalidated
 	std::shared_ptr<CatalogSnapshot> GetSnapshot(duckdb::cxx::Context &context);
 	void Invalidate();
 	const duckdb::cxx::VirtualScanFunction &GetScanFunction() const {
@@ -66,15 +68,23 @@ public:
 private:
 	std::shared_ptr<CatalogSnapshot> Load(duckdb::cxx::Context &context);
 
+	//! Whether this database instance runs a server, whose statements may look at
+	//! this database while it loads
+	bool ServesInProcess();
+
 	std::string name;
+	std::shared_ptr<QuackState> state;
 	std::shared_ptr<ClientConnection> connection;
 	std::unique_ptr<duckdb::cxx::VirtualScanFunction> scan_function;
 	std::mutex lock;
 	bool loading = false;
+	//! Signalled when a load ends
+	std::condition_variable load_done;
 	uint64_t invalidated_version = 1;
 	uint64_t loaded_version = 0;
 	std::shared_ptr<CatalogSnapshot> snapshot;
-	//! Every snapshot ever loaded: the engine may hold on to their entries beyond a transaction
+	//! Every snapshot ever loaded: the engine may hold on to their entries beyond
+	//! a transaction
 	std::vector<std::shared_ptr<CatalogSnapshot>> all_snapshots;
 };
 
@@ -84,9 +94,11 @@ duckdb::cxx::TableFunction CreateRemoteTableScan(duckdb::cxx::Factory &factory);
 //! What a scan of a remote query or table reads
 struct RemoteScanBindData {
 	std::shared_ptr<ClientConnection> connection;
-	//! The query to run again when the PREPARE response of bind was consumed already
+	//! The query to run again when the PREPARE response of bind was consumed
+	//! already
 	std::string sql;
-	//! For an attached table: the table as the server names it, and its column count
+	//! For an attached table: the table as the server names it, and its column
+	//! count
 	std::string remote_table;
 	idx_t column_count = 0;
 	//! The PREPARE response of bind, taken by the first scan

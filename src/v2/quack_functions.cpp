@@ -342,6 +342,7 @@ TableFunction CreateRemoteTableScan(Factory &factory) {
 	auto function = TableFunction::Create(factory);
 	function.SetName("quack_query")
 	    .SetProjectionPushdown(true)
+	    .AddVirtualColumn(TableFunction::VirtualColumn::EMPTY)
 	    .SetInitGlobalCallback(RemoteScanInitGlobal)
 	    .SetExecCallback(RemoteScanExec);
 	return function;
@@ -545,7 +546,8 @@ static void SizeOutput(DataChunk &output, idx_t rows) {
 	}
 }
 
-//! The default of quack_serve's listen_uri: an omitted argument listens on quack:localhost, a NULL one is an error
+//! The default of quack_serve's listen_uri: an omitted argument listens on
+//! quack:localhost, a NULL one is an error
 static constexpr const char *SERVE_DEFAULT_URI_SENTINEL = "\x01quack_serve default";
 
 static void ServeBind(TableFunction::BindInput &input) {

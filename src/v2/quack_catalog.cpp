@@ -7,7 +7,9 @@
 #include <deque>
 #include <algorithm>
 #include <exception>
+#include <functional>
 #include <map>
+#include <optional>
 #include <random>
 #include <unordered_map>
 
@@ -17,14 +19,24 @@ using namespace duckdb::cxx;
 
 class QuackSchema;
 
-//! The server's catalog as one load saw it
+//! The server's catalog as one load saw it. The schemas form a tree that
+//! mirrors the server: a nested schema is nested here as well, and a catalog of
+//! the server other than its default one is a top-level schema holding that
+//! catalog's schemas.
 struct CatalogSnapshot {
+	//! Every schema, at every level, parents before the schemas nested in them
 	std::vector<std::unique_ptr<QuackSchema>> schemas;
+	//! The top-level schemas
 	std::unordered_map<std::string, QuackSchema *> by_name;
 };
 
-static std::string RemoteName(const std::string &schema, const std::string &name) {
-	return SqlIdentifier(schema) + "." + SqlIdentifier(name);
+//! A qualified name as the server resolves it
+static std::string RemoteName(const std::vector<std::string> &path) {
+	std::string result;
+	for (auto &part : path) {
+		result += (result.empty() ? "" : ".") + SqlIdentifier(part);
+	}
+	return result;
 }
 
 //===--------------------------------------------------------------------===//
@@ -73,8 +85,40 @@ public:
 //===--------------------------------------------------------------------===//
 class QuackSchema final : public VirtualSchemaEntry {
 public:
-	QuackSchema(QuackDatabase &database, std::string name_p)
-	    : VirtualSchemaEntry(database, name_p), database(database), name(std::move(name_p)) {
+	QuackSchema(QuackDatabase &database, const std::string &name)
+	    : VirtualSchemaEntry(database, name), database(database), remote_path {name} {
+	}
+	QuackSchema(QuackSchema &parent, const std::string &name)
+	    : VirtualSchemaEntry(parent, name), database(parent.database), remote_path(parent.remote_path) {
+		remote_path.push_back(name);
+	}
+
+	//! The schema nested in this one under `name`, or null
+	QuackSchema *FindChild(const std::string &child_name) const {
+		auto entry = children.find(Lower(child_name));
+		return entry == children.end() ? nullptr : entry->second;
+	}
+	void AddChild(QuackSchema &child) {
+		children[Lower(std::string(child.GetName()))] = &child;
+	}
+	//! The schema as the server names it: the local schema path, which mirrors
+	//! the server's
+	std::string RemoteSchemaName() const {
+		return RemoteName(remote_path);
+	}
+	//! The schema path as an error message shows it
+	std::string DisplayName() const {
+		std::string result;
+		for (auto &part : remote_path) {
+			result += (result.empty() ? "" : ".") + part;
+		}
+		return result;
+	}
+	//! An entry of this schema as the server names it
+	std::string RemoteEntryName(const std::string &entry_name) const {
+		auto path = remote_path;
+		path.push_back(entry_name);
+		return RemoteName(path);
 	}
 
 	VirtualCatalogEntry *FindTable(TableFindInput &input) override {
@@ -132,13 +176,11 @@ public:
 		entries[Lower(std::string(view->GetName()))] = view.get();
 		views.push_back(std::move(view));
 	}
-	const std::string &Name() const {
-		return name;
-	}
 
 private:
 	QuackDatabase &database;
-	std::string name;
+	std::vector<std::string> remote_path;
+	std::unordered_map<std::string, QuackSchema *> children;
 	std::unordered_map<std::string, VirtualCatalogEntry *> entries;
 	std::vector<std::unique_ptr<QuackTable>> tables;
 	std::vector<std::unique_ptr<QuackView>> views;
@@ -240,8 +282,9 @@ public:
 		{
 			std::unique_lock<std::mutex> guard(lock);
 			if (ordered && batch) {
-				// a sink's minimum is that of its last batch change: the largest one any sink saw is the
-				// current one. What lies below it can go out, or a wait for the budget would never end.
+				// a sink's minimum is that of its last batch change: the largest one
+				// any sink saw is the current one. What lies below it can go out, or a
+				// wait for the budget would never end.
 				observed_minimum = std::max(observed_minimum, batch->second);
 				ReleaseCompleteBatches(observed_minimum);
 			}
@@ -331,7 +374,8 @@ private:
 		}
 	}
 
-	//! Every batch below the minimum is complete: they go out in their order. Requires `lock`.
+	//! Every batch below the minimum is complete: they go out in their order.
+	//! Requires `lock`.
 	void ReleaseCompleteBatches(idx_t minimum) {
 		bool released = false;
 		while (!pending.empty() && pending.begin()->first < minimum) {
@@ -499,7 +543,7 @@ VirtualTableEntry &QuackSchema::CreateTable(TableCreateInput &input) {
 		info.AddColumn(std::string(input.GetColumnName(i)), input.GetColumnType(i));
 	}
 	info.SetScanFunction(database.GetScanFunction());
-	auto table = std::make_unique<QuackTable>(*this, info, database, RemoteName(name, std::string(input.GetName())));
+	auto table = std::make_unique<QuackTable>(*this, info, database, RemoteEntryName(std::string(input.GetName())));
 	auto &result = *table;
 	std::lock_guard<std::mutex> guard(lock);
 	created.push_back(std::move(table));
@@ -513,7 +557,7 @@ VirtualViewEntry &QuackSchema::CreateView(ViewCreateInput &input) {
 	database.Invalidate();
 	auto view_name = std::string(input.GetName());
 	VirtualViewInfo info(view_name, "FROM quack_query_by_name(" + SqlString(database.GetName()) + ", " +
-	                                    SqlString("FROM " + RemoteName(name, view_name)) + ")");
+	                                    SqlString("FROM " + RemoteEntryName(view_name)) + ")");
 	auto view = std::make_unique<QuackView>(*this, info);
 	auto &result = *view;
 	std::lock_guard<std::mutex> guard(lock);
@@ -530,7 +574,7 @@ void QuackSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
 
 void QuackSchema::DropView(VirtualViewEntry &view, ViewDropInput &input) {
 	auto &context = input.GetContext();
-	Transaction(input).Query(context, "DROP VIEW " + RemoteName(name, std::string(view.GetName())) +
+	Transaction(input).Query(context, "DROP VIEW " + RemoteEntryName(std::string(view.GetName())) +
 	                                      (input.IsCascade() ? " CASCADE" : ""));
 	database.Invalidate();
 }
@@ -623,7 +667,8 @@ static std::shared_ptr<ClientConnection> ConnectForAttach(VirtualCatalog::Attach
 }
 
 QuackDatabase::QuackDatabase(VirtualCatalog::AttachInput &input)
-    : VirtualDatabase(input), name(input.GetName()), connection(ConnectForAttach(input)) {
+    : VirtualDatabase(input), name(input.GetName()), state(input.GetUserData<QuackStateRef>().state),
+      connection(ConnectForAttach(input)) {
 	auto &context = input.GetContext();
 	scan_function = std::make_unique<VirtualScanFunction>(*this, CreateRemoteTableScan(context.GetFactory()));
 	// the quack: URI of the server, as duckdb_databases() shows it
@@ -655,6 +700,11 @@ QuackTransaction &QuackDatabase::GetTransaction(Context &context, QuackDatabase 
 	return database.VirtualDatabase::GetTransaction(context, false).Cast<QuackTransaction>();
 }
 
+bool QuackDatabase::ServesInProcess() {
+	std::lock_guard<std::mutex> guard(state->lock);
+	return !state->servers.empty();
+}
+
 void QuackDatabase::Invalidate() {
 	std::lock_guard<std::mutex> guard(lock);
 	invalidated_version++;
@@ -665,12 +715,18 @@ std::shared_ptr<CatalogSnapshot> QuackDatabase::GetSnapshot(Context &context) {
 	// again: it waits for itself
 	auto session = Server::CurrentSession();
 	bool own_connection = session && session->id == connection->ConnectionId();
+	bool may_reenter = session || ServesInProcess();
 	std::unique_lock<std::mutex> guard(lock);
 	while (loaded_version != invalidated_version) {
 		if (loading) {
-			// the loader's query may run in this very process and look at this
-			// database: it gets what is loaded
-			break;
+			if (may_reenter) {
+				// the loader's query may run in this very process and look at this
+				// database: it gets what is loaded
+				break;
+			}
+			// another caller loads: wait for it, and load again if it failed
+			load_done.wait(guard, [&] { return !loading; });
+			continue;
 		}
 		if (own_connection) {
 			throw InvalidInputException("A statement cannot route back through its own connection "
@@ -690,6 +746,7 @@ std::shared_ptr<CatalogSnapshot> QuackDatabase::GetSnapshot(Context &context) {
 		}
 		guard.lock();
 		loading = false;
+		load_done.notify_all();
 		if (failure) {
 			std::rethrow_exception(failure);
 		}
@@ -705,57 +762,255 @@ static std::string Text(const DataChunk &chunk, idx_t column, idx_t row) {
 	return value.IsNull() ? std::string() : value.ToText();
 }
 
+//! The PRIMARY KEY, UNIQUE and CHECK constraints of a CREATE TABLE as the
+//! server writes it, as table constraints: those of its columns and those of
+//! the table. The server enforces the foreign keys, which are left out.
+static std::vector<std::string> ParseConstraints(const Connection &client, const std::string &sql) {
+	struct Piece {
+		std::string text;
+		idx_t start;
+		idx_t end;
+		//! '(', ')' or ',' for punctuation, 0 otherwise
+		char punctuation;
+	};
+	std::vector<Piece> pieces;
+	for (auto &token : client.Tokenize(sql).tokens) {
+		if (token.type == TokenType::COMMENT) {
+			continue;
+		}
+		auto lexeme = sql.substr(token.start, token.length);
+		if (token.type != TokenType::OPERATOR) {
+			pieces.push_back(Piece {lexeme, token.start, token.start + token.length, 0});
+			continue;
+		}
+		// a run of punctuation, such as "((" or "),"
+		for (idx_t i = 0; i < lexeme.size(); i++) {
+			auto c = lexeme[i];
+			char punctuation = c == '(' || c == ')' || c == ',' ? c : 0;
+			pieces.push_back(Piece {lexeme.substr(i, 1), token.start + i, token.start + i + 1, punctuation});
+		}
+	}
+	std::vector<std::string> result;
+	auto is_word = [&](idx_t index, idx_t end, const char *word) {
+		return index < end && pieces[index].punctuation == 0 && CIEquals(pieces[index].text, word);
+	};
+	// the parenthesized expression starting at `open`, or nothing
+	auto parenthesized = [&](idx_t open, idx_t end) -> std::optional<std::pair<idx_t, idx_t>> {
+		if (open >= end || pieces[open].punctuation != '(') {
+			return std::nullopt;
+		}
+		int depth = 0;
+		for (idx_t close = open; close < end; close++) {
+			depth += pieces[close].punctuation == '(' ? 1 : pieces[close].punctuation == ')' ? -1 : 0;
+			if (depth == 0) {
+				return std::make_pair(open, close);
+			}
+		}
+		return std::nullopt;
+	};
+	// one element of the column list: a column definition or a table constraint
+	auto element = [&](idx_t begin, idx_t end) {
+		if (begin >= end) {
+			return;
+		}
+		auto first = begin;
+		if (is_word(first, end, "CONSTRAINT")) {
+			first += 2;
+		}
+		if (is_word(first, end, "PRIMARY") || is_word(first, end, "UNIQUE") || is_word(first, end, "CHECK")) {
+			result.push_back(sql.substr(pieces[first].start, pieces[end - 1].end - pieces[first].start));
+			return;
+		}
+		if (is_word(first, end, "FOREIGN")) {
+			return;
+		}
+		auto &column = pieces[begin].text;
+		int depth = 0;
+		for (auto i = begin + 1; i < end; i++) {
+			auto punctuation = pieces[i].punctuation;
+			if (punctuation == '(' || punctuation == ')') {
+				depth += punctuation == '(' ? 1 : -1;
+				continue;
+			}
+			if (depth != 0) {
+				continue;
+			}
+			if (is_word(i, end, "PRIMARY")) {
+				result.push_back("PRIMARY KEY (" + column + ")");
+			} else if (is_word(i, end, "UNIQUE")) {
+				result.push_back("UNIQUE (" + column + ")");
+			} else if (is_word(i, end, "CHECK")) {
+				auto range = parenthesized(i + 1, end);
+				if (range) {
+					auto &open = pieces[range->first];
+					result.push_back("CHECK " + sql.substr(open.start, pieces[range->second].end - open.start));
+					i = range->second;
+				}
+			}
+		}
+	};
+	idx_t i = 0;
+	while (i < pieces.size() && pieces[i].punctuation != '(') {
+		i++;
+	}
+	int depth = 0;
+	idx_t element_start = i + 1;
+	for (; i < pieces.size(); i++) {
+		auto punctuation = pieces[i].punctuation;
+		if (punctuation == '(') {
+			depth++;
+		} else if (punctuation == ')') {
+			depth--;
+			if (depth == 0) {
+				element(element_start, i);
+				break;
+			}
+		} else if (punctuation == ',' && depth == 1) {
+			element(element_start, i);
+			element_start = i + 1;
+		}
+	}
+	return result;
+}
+
+//! Binds the CHECK constraints of a remote table on the client, as the original
+//! binds the CREATE TABLE: a CHECK calling what only the server has fails the
+//! ATTACH, instead of every INSERT into the table later
+static void BindChecks(Connection &client, Factory &factory, const LogicalType &row_type,
+                       const std::vector<std::string> &constraints) {
+	std::vector<LogicalType> types;
+	std::vector<std::string> names;
+	for (idx_t c = 0; c < row_type.GetStructChildCount(); c++) {
+		types.push_back(row_type.GetStructChildType(c));
+		names.emplace_back(row_type.GetStructChildName(c));
+	}
+	std::optional<ColumnDataCollection> rows;
+	for (auto &constraint : constraints) {
+		if (constraint.size() < 5 || !CIEquals(constraint.substr(0, 5), "CHECK")) {
+			continue;
+		}
+		if (!rows) {
+			rows = factory.CreateColumnDataCollection(types);
+		}
+		auto statements = client.ParseSQL("SELECT " + constraint.substr(5) + " FROM __quack_check_row", false);
+		auto statement = statements.Next();
+		statement.AddCollection("__quack_check_row", *rows, names);
+		client.Bind(statement);
+	}
+}
+
 std::shared_ptr<CatalogSnapshot> QuackDatabase::Load(Context &context) {
 	auto &factory = context.GetFactory();
 	auto result = std::make_shared<CatalogSnapshot>();
-	// the top-level schemas of the server's default catalog; nested schemas and
-	// other catalogs are not exposed
-	auto schemas = connection->Query(context, "SELECT schema_name FROM duckdb_schemas() WHERE database_name = "
-	                                          "current_database() AND parent_schema_oid IS NULL ORDER BY oid");
+	// every schema of every catalog of the server, with its parent; parents come
+	// first
+	auto schemas = connection->Query(context, "SELECT oid, database_name, schema_name, parent_schema_oid, "
+	                                          "current_database() FROM duckdb_schemas() WHERE database_name NOT IN "
+	                                          "('system', 'temp') ORDER BY (database_name = current_database()) DESC, "
+	                                          "database_name, oid");
+	struct RemoteSchema {
+		std::string database;
+		std::string name;
+		std::optional<int64_t> parent;
+	};
+	std::map<int64_t, RemoteSchema> remote_schemas;
+	std::vector<int64_t> order;
+	std::string default_catalog;
 	for (auto &chunk : schemas.chunks) {
 		for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
-			auto schema_name = Text(chunk, 0, row);
-			if (result->by_name.count(Lower(schema_name))) {
-				continue;
-			}
-			auto schema = std::make_unique<QuackSchema>(*this, schema_name);
-			result->by_name[Lower(schema_name)] = schema.get();
-			result->schemas.push_back(std::move(schema));
+			auto oid = chunk.GetVector(0).GetValue(row).Get<int64_t>();
+			auto parent = chunk.GetVector(3).GetValue(row);
+			remote_schemas[oid] =
+			    RemoteSchema {Text(chunk, 1, row), Text(chunk, 2, row),
+			                  parent.IsNull() ? std::nullopt : std::optional<int64_t>(parent.Get<int64_t>())};
+			order.push_back(oid);
+			default_catalog = Text(chunk, 4, row);
 		}
 	}
-	auto top_level = std::string("schema_oid IN (SELECT oid FROM duckdb_schemas() WHERE "
-	                             "parent_schema_oid IS NULL)");
-	auto relations = connection->Query(context, "SELECT schema_name, table_name, 'table', sql FROM "
-	                                            "duckdb_tables() WHERE database_name = "
-	                                            "current_database() AND " +
-	                                                top_level +
-	                                                " UNION ALL SELECT schema_name, view_name, 'view', NULL "
-	                                                "FROM duckdb_views() WHERE database_name = "
-	                                                "current_database() AND NOT internal AND " +
-	                                                top_level);
+	std::map<int64_t, QuackSchema *> by_oid;
+	auto add_top_level = [&](const std::string &schema_name) -> QuackSchema & {
+		auto entry = result->by_name.find(Lower(schema_name));
+		if (entry != result->by_name.end()) {
+			return *entry->second;
+		}
+		result->schemas.push_back(std::make_unique<QuackSchema>(*this, schema_name));
+		auto &schema = *result->schemas.back();
+		result->by_name[Lower(schema_name)] = &schema;
+		return schema;
+	};
+	auto add_child = [&](QuackSchema &parent, const std::string &schema_name) -> QuackSchema & {
+		auto existing = parent.FindChild(schema_name);
+		if (existing) {
+			return *existing;
+		}
+		result->schemas.push_back(std::make_unique<QuackSchema>(parent, schema_name));
+		auto &schema = *result->schemas.back();
+		parent.AddChild(schema);
+		return schema;
+	};
+	// a schema is registered after its parent, whatever order the server lists
+	// them in
+	std::function<QuackSchema *(int64_t)> resolve = [&](int64_t oid) -> QuackSchema * {
+		auto known = by_oid.find(oid);
+		if (known != by_oid.end()) {
+			return known->second;
+		}
+		auto entry = remote_schemas.find(oid);
+		if (entry == remote_schemas.end()) {
+			return nullptr;
+		}
+		auto &remote = entry->second;
+		QuackSchema *schema;
+		if (remote.parent) {
+			auto parent = resolve(*remote.parent);
+			if (!parent) {
+				return nullptr;
+			}
+			schema = &add_child(*parent, remote.name);
+		} else if (CIEquals(remote.database, default_catalog)) {
+			schema = &add_top_level(remote.name);
+		} else {
+			// a catalog other than the server's default one is a schema holding the
+			// catalog's schemas, so that schemas of the same name in different
+			// catalogs stay apart
+			schema = &add_child(add_top_level(remote.database), remote.name);
+		}
+		by_oid[oid] = schema;
+		return schema;
+	};
+	for (auto oid : order) {
+		resolve(oid);
+	}
+	auto relations = connection->Query(context, "SELECT schema_oid, table_oid, table_name, 'table', sql FROM "
+	                                            "duckdb_tables() WHERE database_name NOT IN ('system', 'temp') "
+	                                            "UNION ALL SELECT schema_oid, view_oid, view_name, 'view', NULL "
+	                                            "FROM duckdb_views() WHERE database_name NOT IN ('system', 'temp') "
+	                                            "AND NOT internal");
 	struct Relation {
-		std::string schema;
+		QuackSchema *schema;
+		int64_t oid;
 		std::string name;
 		std::string sql;
 	};
 	std::vector<Relation> tables;
 	for (auto &chunk : relations.chunks) {
 		for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
-			auto schema_name = Text(chunk, 0, row);
-			auto entry = result->by_name.find(Lower(schema_name));
-			if (entry == result->by_name.end()) {
+			auto schema_entry = by_oid.find(chunk.GetVector(0).GetValue(row).Get<int64_t>());
+			if (schema_entry == by_oid.end()) {
 				continue;
 			}
-			auto relation_name = Text(chunk, 1, row);
-			if (Text(chunk, 2, row) == "view") {
+			auto &schema = *schema_entry->second;
+			auto relation_name = Text(chunk, 2, row);
+			if (Text(chunk, 3, row) == "view") {
 				// the view runs on the server: its definition can refer to whatever the
 				// server has
 				VirtualViewInfo info(relation_name, "FROM quack_query_by_name(" + SqlString(name) + ", " +
-				                                        SqlString("FROM " + RemoteName(schema_name, relation_name)) +
+				                                        SqlString("FROM " + schema.RemoteEntryName(relation_name)) +
 				                                        ")");
-				entry->second->AddView(std::make_unique<QuackView>(*entry->second, info));
+				schema.AddView(std::make_unique<QuackView>(schema, info));
 			} else {
-				tables.push_back(Relation {schema_name, relation_name, Text(chunk, 3, row)});
+				tables.push_back(Relation {&schema, chunk.GetVector(1).GetValue(row).Get<int64_t>(), relation_name,
+				                           Text(chunk, 4, row)});
 			}
 		}
 	}
@@ -767,38 +1022,31 @@ std::shared_ptr<CatalogSnapshot> QuackDatabase::Load(Context &context) {
 	std::string types_sql = "SELECT ";
 	for (idx_t i = 0; i < tables.size(); i++) {
 		types_sql += (i == 0 ? "" : ", ") + std::string("(SELECT __quack_row FROM ") +
-		             RemoteName(tables[i].schema, tables[i].name) + " AS __quack_row LIMIT 0) AS \"" +
+		             tables[i].schema->RemoteEntryName(tables[i].name) + " AS __quack_row LIMIT 0) AS \"" +
 		             std::to_string(i) + "\"";
 	}
 	auto types = connection->Query(context, types_sql + " LIMIT 0");
-	// defaults, NOT NULL and constraints
-	auto columns = connection->Query(context, "SELECT schema_name, table_name, column_name, column_default, "
-	                                          "is_nullable FROM duckdb_columns() "
-	                                          "WHERE database_name = current_database()");
-	std::map<std::pair<std::string, std::string>, std::map<std::string, std::pair<std::string, bool>>> column_info;
+	// defaults and NOT NULL
+	auto columns = connection->Query(context, "SELECT table_oid, column_name, column_default, is_nullable FROM "
+	                                          "duckdb_columns() WHERE database_name NOT IN ('system', 'temp')");
+	std::map<int64_t, std::map<std::string, std::pair<std::string, bool>>> column_info;
 	for (auto &chunk : columns.chunks) {
 		for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
-			auto nullable = chunk.GetVector(4).GetValue(row);
-			column_info[{Text(chunk, 0, row), Text(chunk, 1, row)}][Text(chunk, 2, row)] = {
-			    Text(chunk, 3, row), !nullable.IsNull() && !nullable.Get<bool>()};
+			auto nullable = chunk.GetVector(3).GetValue(row);
+			column_info[chunk.GetVector(0).GetValue(row).Get<int64_t>()][Text(chunk, 1, row)] = {
+			    Text(chunk, 2, row), !nullable.IsNull() && !nullable.Get<bool>()};
 		}
 	}
-	auto constraints = connection->Query(context, "SELECT schema_name, table_name, constraint_text FROM "
-	                                              "duckdb_constraints() WHERE database_name = "
-	                                              "current_database() AND constraint_type IN ('PRIMARY KEY', "
-	                                              "'UNIQUE', 'CHECK')");
-	std::map<std::pair<std::string, std::string>, std::vector<std::string>> table_constraints;
-	for (auto &chunk : constraints.chunks) {
-		for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
-			table_constraints[{Text(chunk, 0, row), Text(chunk, 1, row)}].push_back(Text(chunk, 2, row));
-		}
-	}
+	// the constraints come from the CREATE TABLE: the server's
+	// duckdb_constraints() binds every CHECK, and fails on one it cannot bind
+	// outside the search path it was created with
+	auto client = context.Connect();
 	for (idx_t i = 0; i < tables.size(); i++) {
 		auto &relation = tables[i];
-		auto &schema = *result->by_name[Lower(relation.schema)];
+		auto &schema = *relation.schema;
 		auto &row_type = types.types[i];
 		VirtualTableInfo info(relation.name);
-		auto &info_by_column = column_info[{relation.schema, relation.name}];
+		auto &info_by_column = column_info[relation.oid];
 		for (idx_t c = 0; c < row_type.GetStructChildCount(); c++) {
 			auto column_name = std::string(row_type.GetStructChildName(c));
 			info.AddColumn(column_name, row_type.GetStructChildType(c));
@@ -815,16 +1063,21 @@ std::shared_ptr<CatalogSnapshot> QuackDatabase::Load(Context &context) {
 				info.SetColumnValue(c, VirtualTableInfo::ColumnValue::REMOTE_DEFAULT);
 			}
 		}
-		for (auto &constraint : table_constraints[{relation.schema, relation.name}]) {
-			info.AddConstraint(constraint);
-		}
+		// the server's rowid is not readable through a scan: a query asking for it
+		// is pushed down whole, or fails
+		info.SetRowId();
 		info.SetScanFunction(*scan_function);
 		try {
-			schema.AddTable(
-			    std::make_unique<QuackTable>(schema, info, *this, RemoteName(relation.schema, relation.name)));
+			auto constraints = ParseConstraints(client, relation.sql);
+			for (auto &constraint : constraints) {
+				info.AddConstraint(constraint);
+			}
+			BindChecks(client, factory, row_type, constraints);
+			schema.AddTable(std::make_unique<QuackTable>(schema, info, *this, schema.RemoteEntryName(relation.name)));
 		} catch (std::exception &ex) {
-			throw BinderException("Failed to bind remote table " + relation.schema + "." + relation.name +
-			                      " while attaching quack catalog \"" + name + "\": " + ex.what() +
+			auto display_name = schema.DisplayName() + "." + relation.name;
+			throw BinderException("Failed to bind remote table " + display_name + " while attaching quack catalog \"" +
+			                      name + "\": " + ex.what() +
 			                      "\nQuack ATTACH requires all remote table "
 			                      "definitions to bind on the client.\n"
 			                      "For Iceberg tables listed with UNKNOWN column "
@@ -843,10 +1096,17 @@ std::unique_ptr<VirtualCatalogTransaction> QuackDatabase::BeginTransaction(Begin
 }
 
 VirtualSchemaEntry *QuackDatabase::FindSchema(SchemaFindInput &input) {
+	auto name = std::string(input.GetName());
+	auto parent = input.GetParent();
+	if (parent) {
+		// the parent comes from the snapshot it was found in, which holds its
+		// children
+		return parent->Cast<QuackSchema>().FindChild(name);
+	}
 	auto &context = input.GetContext();
 	auto current = GetSnapshot(context);
 	Transaction(input).Retain(current);
-	auto entry = current->by_name.find(Lower(std::string(input.GetName())));
+	auto entry = current->by_name.find(Lower(name));
 	return entry == current->by_name.end() ? nullptr : entry->second;
 }
 
@@ -860,19 +1120,29 @@ void QuackDatabase::ListSchemas(SchemaListInput &input) {
 
 VirtualSchemaEntry &QuackDatabase::CreateSchema(SchemaCreateInput &input) {
 	auto &context = input.GetContext();
+	// the local schema path is how the server names the schema, so the SQL
+	// without the database name creates it
 	Transaction(input).Query(context, std::string(input.GetSQL()));
 	Invalidate();
-	auto current = GetSnapshot(context);
-	auto entry = current->by_name.find(Lower(std::string(input.GetName())));
-	if (entry == current->by_name.end()) {
-		throw InvalidInputException("Schema \"" + std::string(input.GetName()) + "\" was not created on the server");
+	// the schema as the statement creating it sees it, below the parent it was
+	// created in; lookups after it go to the snapshot loaded next
+	auto holder = std::make_shared<CatalogSnapshot>();
+	auto name = std::string(input.GetName());
+	auto parent = input.GetParent();
+	if (parent) {
+		holder->schemas.push_back(std::make_unique<QuackSchema>(parent->Cast<QuackSchema>(), name));
+	} else {
+		holder->schemas.push_back(std::make_unique<QuackSchema>(*this, name));
 	}
-	return *entry->second;
+	auto &result = *holder->schemas.back();
+	std::lock_guard<std::mutex> guard(lock);
+	all_snapshots.push_back(std::move(holder));
+	return result;
 }
 
 void QuackDatabase::DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) {
 	auto &context = input.GetContext();
-	Transaction(input).Query(context, "DROP SCHEMA " + SqlIdentifier(std::string(schema.GetName())) +
+	Transaction(input).Query(context, "DROP SCHEMA " + schema.Cast<QuackSchema>().RemoteSchemaName() +
 	                                      (input.IsCascade() ? " CASCADE" : ""));
 	Invalidate();
 }
@@ -924,6 +1194,8 @@ void ClearQuackCaches(Context &context) {
 void RegisterQuackCatalog(Extension &extension, Factory &factory, const std::shared_ptr<QuackState> &state) {
 	auto catalog = VirtualCatalog::Create<QuackDatabase>(factory, QUACK_CATALOG_TYPE);
 	catalog.SetUserData<QuackStateRef>(QuackStateRef {state});
+	// the schemas mirror the server's schema tree
+	catalog.SetNestedSchemas(true);
 	extension.Register(catalog);
 }
 
