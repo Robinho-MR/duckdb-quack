@@ -460,9 +460,10 @@ std::string Server::Handle(const std::string &body, const std::string &client_ad
 	} catch (...) {
 		response = Message::Error("Unknown error while handling request");
 	}
-	if (response.type == MessageType::ERROR_RESPONSE) {
-		// tell the client whether we are still usable: the database decides
-		// whether it has been invalidated, not the type of the error
+	if (response.type == MessageType::ERROR_RESPONSE && response.exception_type == "FATAL") {
+		// only a fatal error invalidates a database, and one scoped to an
+		// attached database leaves this one usable: ask the database whether
+		// it has been invalidated
 		response.must_invalidate = InstanceInvalidated();
 	}
 	if (should_log) {
