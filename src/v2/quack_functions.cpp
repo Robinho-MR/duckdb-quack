@@ -216,6 +216,9 @@ struct RemoteScanGlobal {
 	//! drop its cache of it
 	bool acknowledge = false;
 	bool acknowledged = false;
+	//! For a query: the result column each output vector reads, as the scan
+	//! asked for them; empty when the server sends the columns already projected
+	std::vector<idx_t> columns;
 };
 
 //! Tells the server the client has the whole result. Best effort: the query has
@@ -278,6 +281,15 @@ void RemoteScanInitGlobal(TableFunction::InitGlobalInput &input) {
 		}
 		PrepareInto(context, *bind.connection, "SELECT " + select + " FROM " + bind.remote_table, *global);
 	} else {
+		// a query returns every column: the scan projects the ones it was asked for
+		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+			auto column = input.GetColumnIndex(i);
+			if (TableFunction::IsVirtualColumn(column) &&
+			    TableFunction::GetVirtualColumn(column) == TableFunction::VirtualColumn::ROW_ID) {
+				throw NotImplementedException("quack does not support rowid on remote tables");
+			}
+			global->columns.push_back(column);
+		}
 		auto &prepared = *bind.prepared;
 		std::unique_lock<std::mutex> guard(prepared.lock);
 		if (!prepared.consumed) {
@@ -328,13 +340,28 @@ void RemoteScanExec(TableFunction::ExecInput &input) {
 	}
 	auto &chunk = *global.current;
 	auto output = input.GetOutputChunk();
-	auto count = std::min(output.GetVectorCount(), chunk.GetVectorCount());
-	for (idx_t c = 0; c < count; c++) {
-		auto vector = output.GetVector(c);
-		vector.Reference(chunk.GetVector(c));
+	if (global.columns.empty()) {
+		auto count = std::min(output.GetVectorCount(), chunk.GetVectorCount());
+		for (idx_t c = 0; c < count; c++) {
+			auto vector = output.GetVector(c);
+			vector.Reference(chunk.GetVector(c));
+		}
+		if (output.GetVectorCount() > 0) {
+			output.GetVector(0).SetSize(chunk.GetRowCount());
+		}
+		return;
 	}
-	if (output.GetVectorCount() > 0) {
-		output.GetVector(0).SetSize(chunk.GetRowCount());
+	for (idx_t c = 0; c < output.GetVectorCount() && c < global.columns.size(); c++) {
+		auto vector = output.GetVector(c);
+		auto column = global.columns[c];
+		if (TableFunction::IsVirtualColumn(column)) {
+			// the empty column of count(*): its value is never read
+			auto &factory = input.GetContext().GetFactory();
+			vector.MakeConstant(Value::CreateNull(factory, vector.GetLogicalType()), chunk.GetRowCount());
+		} else {
+			vector.Reference(chunk.GetVector(column));
+			vector.SetSize(chunk.GetRowCount());
+		}
 	}
 }
 
@@ -1085,6 +1112,8 @@ void RegisterQuackFunctions(Extension &extension, Factory &factory, const std::s
 
 	auto query = TableFunction::Create(factory);
 	query.SetName("quack_query")
+	    .SetProjectionPushdown(true)
+	    .AddVirtualColumn(TableFunction::VirtualColumn::EMPTY)
 	    .SetBindCallback(QuackQueryBind)
 	    .SetInitGlobalCallback(RemoteScanInitGlobal)
 	    .SetExecCallback(RemoteScanExec);
@@ -1100,6 +1129,8 @@ void RegisterQuackFunctions(Extension &extension, Factory &factory, const std::s
 
 	auto by_name = TableFunction::Create(factory);
 	by_name.SetName("quack_query_by_name")
+	    .SetProjectionPushdown(true)
+	    .AddVirtualColumn(TableFunction::VirtualColumn::EMPTY)
 	    .SetBindCallback(QuackQueryByNameBind)
 	    .SetInitGlobalCallback(RemoteScanInitGlobal)
 	    .SetExecCallback(RemoteScanExec);

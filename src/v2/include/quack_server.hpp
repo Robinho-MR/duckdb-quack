@@ -171,6 +171,9 @@ private:
 	//! value
 	std::optional<duckdb::cxx::Value> EvaluateCallback(const std::string &function,
 	                                                   const std::vector<std::string> &args, std::string &error);
+	//! Whether the database this server serves has been invalidated, so that it
+	//! answers no request any more
+	bool InstanceInvalidated();
 
 	duckdb::cxx::InstanceRef instance;
 	//! Makes what the requests carry: chunks and values

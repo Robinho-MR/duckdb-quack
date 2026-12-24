@@ -1196,6 +1196,8 @@ void RegisterQuackCatalog(Extension &extension, Factory &factory, const std::sha
 	catalog.SetUserData<QuackStateRef>(QuackStateRef {state});
 	// the schemas mirror the server's schema tree
 	catalog.SetNestedSchemas(true);
+	// the operators that write to the server are named as the original names them
+	catalog.SetOperatorPrefix("QUACK");
 	extension.Register(catalog);
 }
 

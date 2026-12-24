@@ -460,6 +460,11 @@ std::string Server::Handle(const std::string &body, const std::string &client_ad
 	} catch (...) {
 		response = Message::Error("Unknown error while handling request");
 	}
+	if (response.type == MessageType::ERROR_RESPONSE) {
+		// tell the client whether we are still usable: the database decides
+		// whether it has been invalidated, not the type of the error
+		response.must_invalidate = InstanceInvalidated();
+	}
 	if (should_log) {
 		record.duration_ms = QuackNowMillis() - start;
 		record.response_type = response.type;
@@ -470,6 +475,17 @@ std::string Server::Handle(const std::string &body, const std::string &client_ad
 		WriteQuackLog(instance, control.GetFactory(), record);
 	}
 	return EncodeMessage(response);
+}
+
+bool Server::InstanceInvalidated() {
+	try {
+		auto connection = instance.Connect();
+		connection.Execute("SELECT 1").Drain();
+		return false;
+	} catch (...) {
+		// an invalidated database refuses every query
+		return true;
+	}
 }
 
 std::optional<Value> Server::EvaluateCallback(const std::string &function, const std::vector<std::string> &args,
