@@ -199,6 +199,10 @@ public:
 //===--------------------------------------------------------------------===//
 // Transactions
 //===--------------------------------------------------------------------===//
+QuackTransaction::QuackTransaction(QuackDatabase &database)
+    : database(database), start_version(database.InvalidatedVersion()) {
+}
+
 void QuackTransaction::ForceStart(Context &context) {
 	std::lock_guard<std::mutex> guard(lock);
 	if (started || finished) {
@@ -220,7 +224,7 @@ void QuackTransaction::Commit(Context &context) {
 		try {
 			database.GetConnection()->Query(context, "COMMIT");
 		} catch (...) {
-			database.Invalidate();
+			database.InvalidateIfChangedSince(start_version);
 			throw;
 		}
 	}
@@ -231,7 +235,7 @@ void QuackTransaction::Rollback(Context &context) {
 	if (started && !finished) {
 		finished = true;
 		// the catalog this transaction saw may hold its undone DDL
-		database.Invalidate();
+		database.InvalidateIfChangedSince(start_version);
 		database.GetConnection()->Query(context, "ROLLBACK");
 	}
 }
@@ -708,6 +712,18 @@ bool QuackDatabase::ServesInProcess() {
 void QuackDatabase::Invalidate() {
 	std::lock_guard<std::mutex> guard(lock);
 	invalidated_version++;
+}
+
+void QuackDatabase::InvalidateIfChangedSince(uint64_t version) {
+	std::lock_guard<std::mutex> guard(lock);
+	if (invalidated_version != version) {
+		invalidated_version++;
+	}
+}
+
+uint64_t QuackDatabase::InvalidatedVersion() {
+	std::lock_guard<std::mutex> guard(lock);
+	return invalidated_version;
 }
 
 std::shared_ptr<CatalogSnapshot> QuackDatabase::GetSnapshot(Context &context) {

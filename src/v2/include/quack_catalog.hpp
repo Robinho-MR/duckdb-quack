@@ -16,8 +16,7 @@ struct CatalogSnapshot;
 //! statement that needs it
 class QuackTransaction final : public duckdb::cxx::VirtualCatalogTransaction {
 public:
-	explicit QuackTransaction(QuackDatabase &database) : database(database) {
-	}
+	explicit QuackTransaction(QuackDatabase &database);
 	void Commit(duckdb::cxx::Context &context) override;
 	void Rollback(duckdb::cxx::Context &context) override;
 	//! Begins the transaction on the server, unless it began already
@@ -29,6 +28,8 @@ public:
 
 private:
 	QuackDatabase &database;
+	//! The catalog version when the transaction began
+	uint64_t start_version;
 	bool started = false;
 	bool finished = false;
 	std::mutex lock;
@@ -58,6 +59,9 @@ public:
 	//! invalidated
 	std::shared_ptr<CatalogSnapshot> GetSnapshot(duckdb::cxx::Context &context);
 	void Invalidate();
+	//! Invalidates the snapshot if the catalog changed since `version`
+	void InvalidateIfChangedSince(uint64_t version);
+	uint64_t InvalidatedVersion();
 	const duckdb::cxx::VirtualScanFunction &GetScanFunction() const {
 		return *scan_function;
 	}
