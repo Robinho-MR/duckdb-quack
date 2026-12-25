@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <deque>
+#include <random>
 #include <set>
 
 namespace quack {
@@ -1133,6 +1134,49 @@ static void UriParserExec(ScalarFunction::ExecInput &input) {
 	}
 }
 
+//! A readable random node name, `adjective-duck-xxxx`
+static std::string QuackNodeName(uint32_t random_bits) {
+	static constexpr const char *ADJECTIVES[] = {
+	    "brave", "bold",   "swift",  "sleek",  "gentle", "jolly",  "merry",  "plucky", "scrappy", "hardy",  "sturdy",
+	    "witty", "clever", "quick",  "sharp",  "eager",  "glossy", "downy",  "dapper", "jaunty",  "cheery", "mellow",
+	    "snug",  "crisp",  "golden", "silver", "copper", "sunny",  "sleepy", "dreamy", "zesty",   "bright"};
+	static constexpr const char *DUCKS[] = {
+	    "mallard",   "pintail",    "wigeon",    "teal",      "shoveler", "gadwall",  "canvasback", "scaup",
+	    "goldeneye", "bufflehead", "merganser", "eider",     "mandarin", "muscovy",  "pochard",    "smew",
+	    "garganey",  "ringneck",   "redhead",   "harlequin", "shelduck", "whistler", "steamer",    "torrent",
+	    "drake",     "rouen",      "cayuga",    "aylesbury", "nivis",    "eatoni",   "andium",     "variegata"};
+	static constexpr const char *HEX_DIGITS = "0123456789abcdef";
+	constexpr uint32_t ADJECTIVE_COUNT = sizeof(ADJECTIVES) / sizeof(ADJECTIVES[0]);
+	constexpr uint32_t DUCK_COUNT = sizeof(DUCKS) / sizeof(DUCKS[0]);
+	// the words take the low part of the 32 random bits, and the suffix needs 16 of the bits that remain
+	static_assert(ADJECTIVE_COUNT * DUCK_COUNT <= (1U << 16U), "the word lists leave too few bits for the suffix");
+	// each part consumes its own bits, so the parts are independent
+	std::string name = ADJECTIVES[random_bits % ADJECTIVE_COUNT];
+	random_bits /= ADJECTIVE_COUNT;
+	name += '-';
+	name += DUCKS[random_bits % DUCK_COUNT];
+	random_bits /= DUCK_COUNT;
+	name += '-';
+	name += HEX_DIGITS[(random_bits >> 12U) & 0xFU];
+	name += HEX_DIGITS[(random_bits >> 8U) & 0xFU];
+	name += HEX_DIGITS[(random_bits >> 4U) & 0xFU];
+	name += HEX_DIGITS[random_bits & 0xFU];
+	return name;
+}
+
+static uint32_t RandomBits() {
+	thread_local std::mt19937 engine(std::random_device {}());
+	return static_cast<uint32_t>(engine());
+}
+
+static void WhoamiRandomNameExec(ScalarFunction::ExecInput &input) {
+	auto result = input.GetResult();
+	result.SetSize(input.GetRowCount());
+	for (idx_t row = 0; row < input.GetRowCount(); row++) {
+		result.AssignString(row, QuackNodeName(RandomBits()));
+	}
+}
+
 //===--------------------------------------------------------------------===//
 // The secret type
 //===--------------------------------------------------------------------===//
@@ -1177,6 +1221,19 @@ static void AddOption(Extension &extension, Factory &factory, const char *name, 
 	if (global) {
 		option.SetDefaultScope(SettingScope::GLOBAL);
 	}
+	extension.Register(option);
+}
+
+//! A setting of the node: GLOBAL only, a session cannot have its own
+static void AddNodeOption(Extension &extension, Factory &factory, const char *name, const char *type,
+                          const Value &value, const char *description) {
+	auto option = CustomOption::Create(factory);
+	option.SetName(name)
+	    .SetType(factory.ParseType(type))
+	    .SetDefaultValue(value)
+	    .SetDescription(description)
+	    .SetDefaultScope(SettingScope::GLOBAL)
+	    .SetSupportsScope(SettingScope::SESSION, false);
 	extension.Register(option);
 }
 
@@ -1364,6 +1421,13 @@ void RegisterQuackFunctions(Extension &extension, Factory &factory, const std::s
 	                                     "BOOLEAN, ssl BOOLEAN, url VARCHAR)"));
 	extension.Register(uri_parser);
 
+	auto random_name = ScalarFunction::Create(factory);
+	random_name.SetName("whoami_random_name")
+	    .SetExecCallback(WhoamiRandomNameExec)
+	    .SetStability(FunctionStability::VOLATILE);
+	random_name.GetSignature().SetReturnType(varchar);
+	extension.Register(random_name);
+
 	auto secret = SecretFunction::Create(factory);
 	secret.SetType(QUACK_SECRET_TYPE)
 	    .SetProvider("config")
@@ -1453,15 +1517,17 @@ void RegisterQuackFunctions(Extension &extension, Factory &factory, const std::s
 	auto now_us =
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
 	        .count();
-	AddOption(extension, factory, "quack_loaded_at_us", "BIGINT", Value::Create(factory, static_cast<int64_t>(now_us)),
-	          "Epoch microseconds at extension load");
-	AddOption(extension, factory, "whoami_name", "VARCHAR", text(""), "Human-readable name for this node");
-	AddOption(extension, factory, "whoami_provider", "VARCHAR", text(""),
-	          "Deployment provider (ec2, docker, local, ...)");
-	AddOption(extension, factory, "whoami_hostname", "VARCHAR", text(""), "Network hostname / public address");
-	AddOption(extension, factory, "whoami_region", "VARCHAR", text(""), "Deployment region");
-	AddOption(extension, factory, "whoami_started_at", "VARCHAR", text(""), "Node start time (ISO-8601 TIMESTAMP)");
-	AddOption(extension, factory, "whoami_meta", "VARCHAR", text("{}"), "Provider-specific metadata as JSON");
+	AddNodeOption(extension, factory, "quack_loaded_at_us", "BIGINT",
+	              Value::Create(factory, static_cast<int64_t>(now_us)), "Epoch microseconds at extension load");
+	// the identity of the node: set globally, so that the sessions a server opens for its clients see it too
+	AddNodeOption(extension, factory, "whoami_name", "VARCHAR", text(QuackNodeName(RandomBits())),
+	              "Human-readable name for this node, set to '' to opt out.");
+	AddNodeOption(extension, factory, "whoami_provider", "VARCHAR", text(""),
+	              "Deployment provider (ec2, docker, local, ...)");
+	AddNodeOption(extension, factory, "whoami_hostname", "VARCHAR", text(""), "Network hostname / public address");
+	AddNodeOption(extension, factory, "whoami_region", "VARCHAR", text(""), "Deployment region");
+	AddNodeOption(extension, factory, "whoami_started_at", "VARCHAR", text(""), "Node start time (ISO-8601 TIMESTAMP)");
+	AddNodeOption(extension, factory, "whoami_meta", "VARCHAR", text("{}"), "Provider-specific metadata as JSON");
 
 	auto whoami = MacroFunction::CreateTable(factory);
 	whoami.SetName("whoami").SetBody(WHOAMI_SQL);
