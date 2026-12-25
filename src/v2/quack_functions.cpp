@@ -99,13 +99,34 @@ static Secret GetNamedQuackSecret(Context &context, const std::string &name) {
 	return std::move(*secret);
 }
 
-//! The secret that was named, else the one whose scope best matches the address
+//! The secret that has exactly this scope, if there is one
+static std::optional<Secret> FindQuackSecretByScope(Context &context, const QuackScope &scope) {
+	auto match = context.LookupSecret(scope.ToString(), QUACK_SECRET_TYPE);
+	if (!match) {
+		return std::nullopt;
+	}
+	// the secret manager matches by prefix, so only accept the secret if it has the scope that was asked for
+	for (auto &stored_scope : match->GetScopes()) {
+		if (stored_scope == scope.ToString()) {
+			return match;
+		}
+	}
+	return std::nullopt;
+}
+
+//! The secret that was named, else the one with the most specific scope that covers the server at `address`
 static std::optional<Secret> FindQuackSecret(Context &context, const std::optional<std::string> &secret_name,
                                              const QuackAddress &address) {
 	if (secret_name) {
 		return GetNamedQuackSecret(context, *secret_name);
 	}
-	return context.LookupSecret(address.ToString(), QUACK_SECRET_TYPE);
+	// from the most to the least specific scope
+	for (auto &scope : {QuackScope::Server(address), QuackScope::Host(address), QuackScope(QuackScope::ALL_SERVERS)}) {
+		if (auto secret = FindQuackSecretByScope(context, scope)) {
+			return secret;
+		}
+	}
+	return std::nullopt;
 }
 
 //! The one quack secret there is, if there is exactly one
