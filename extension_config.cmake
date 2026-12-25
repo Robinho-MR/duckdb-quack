@@ -3,8 +3,8 @@
 # Extension from this repo
 duckdb_extension_load(quack
     SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}
+    LOAD_TESTS
 )
 
 # Any extra extensions that should be built
 duckdb_extension_load(json)
-duckdb_extension_load(autocomplete)
