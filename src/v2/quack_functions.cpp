@@ -150,6 +150,10 @@ QuackAddress ResolveQuackSecret(Context &context, const std::optional<QuackAddre
 	}
 	QuackAddress default_address(QuackAddress::DEFAULT_URI);
 	secret = FindQuackSecret(context, secret_name, default_address);
+	if (token) {
+		// a token without an address goes to the default address: never to another configured one
+		return default_address;
+	}
 	if (!secret) {
 		// nothing for the default address: a quack secret that is the only one is taken to be the default
 		secret = FindSingleQuackSecret(context);
