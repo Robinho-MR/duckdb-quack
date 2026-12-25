@@ -31,7 +31,9 @@ class ClientConnection {
 public:
 	//! Opens a session. Takes the token and the pinned fingerprint from a quack
 	//! secret when they are not given.
+	//! Connects to a resolved endpoint (see ResolveClientEndpoint) with its token and extra HTTP headers
 	static std::shared_ptr<ClientConnection> Connect(duckdb::cxx::Context &context, QuackUri uri, std::string token,
+	                                                 std::vector<std::pair<std::string, std::string>> headers,
 	                                                 std::string client_id, idx_t heartbeat_timeout_seconds);
 	ClientConnection(QuackUri uri, std::string connection_id, idx_t heartbeat_timeout_seconds,
 	                 std::vector<std::pair<std::string, std::string>> headers, duckdb::cxx::InstanceRef instance);

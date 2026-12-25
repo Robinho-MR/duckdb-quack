@@ -9,6 +9,7 @@
 #include "duckdb_cpp.hpp"
 
 #include <mutex>
+#include <optional>
 
 #include <atomic>
 #include <functional>
@@ -43,14 +44,33 @@ private:
 	std::unique_ptr<duckdb_httplib_openssl::Client> client;
 };
 
+//! The certificate and private key a server presents, as a pair of PEM files
+struct ServerCertificate {
+	std::string cert_file;
+	std::string key_file;
+};
+
+//! How a server listens: without TLS, with the default pair (generated when missing) or with the given files
+struct ServerTlsConfig {
+	enum class Mode : uint8_t { DISABLED, DEFAULT_CERTIFICATE, CERTIFICATE };
+
+	Mode mode = Mode::DISABLED;
+	ServerCertificate certificate;
+
+	bool Enabled() const {
+		return mode != Mode::DISABLED;
+	}
+};
+
 //! An HTTP(S) server answering POST /quack with a handler
 class HttpServer {
 public:
 	using Handler = std::function<std::string(const std::string &body, const std::string &client_address)>;
 
-	//! Binds the socket; `uri` gets the port bound when it asked for port 0. Listens on a thread of its own.
-	HttpServer(QuackUri &uri, const std::string &ssl_cert_file, const std::string &ssl_key_file, idx_t max_connections,
-	           idx_t keep_alive_timeout, Handler handler);
+	//! Binds the socket; `uri` gets the port bound when it asked for port 0. Listens on a thread of its own, over
+	//! TLS with `certificate` when there is one.
+	HttpServer(duckdb::cxx::Context &context, QuackUri &uri, const std::optional<ServerCertificate> &certificate,
+	           idx_t max_connections, idx_t keep_alive_timeout, Handler handler);
 	~HttpServer();
 
 	//! Stops accepting connections. Safe from a request handler.
@@ -73,17 +93,13 @@ private:
 };
 
 namespace tls {
-//! The default certificate directory, ~/.duckdb/extension_data/quack, created when missing
-//! The certificate directory under the given home directory, or under $HOME when it is empty
-std::string DefaultCertificateDirectory(const std::string &home_directory = std::string());
-std::string CertificateFile(const std::string &directory);
-std::string PrivateKeyFile(const std::string &directory);
-bool FileExists(const std::string &path);
-void CreateDirectories(const std::string &path);
-//! Generates a self-signed certificate for localhost and its private key
-void GenerateKeys(const std::string &cert_file, const std::string &key_file);
-//! The SHA-256 fingerprint of a PEM certificate file, as colon-separated hex
-std::string CertificateFingerprint(const std::string &cert_file);
+//! The pair in `directory`, by default `<home>/.duckdb/extension_data/quack`; generated when neither file exists,
+//! an error when only one does. The directory is created when missing.
+ServerCertificate GetOrGenerate(duckdb::cxx::Context &context, const std::string &directory, bool &generated);
+//! The certificate a server with this configuration presents; generates the default pair when missing
+ServerCertificate Resolve(duckdb::cxx::Context &context, const ServerTlsConfig &config);
+//! The SHA-256 fingerprint of the first certificate in a PEM file, as colon-separated hex
+std::string CertificateFingerprint(duckdb::cxx::Context &context, const std::string &cert_file);
 } // namespace tls
 
 } // namespace quack

@@ -133,7 +133,7 @@ struct ConnectionSnapshot {
 
 class Server {
 public:
-	Server(duckdb::cxx::Context &context, QuackUri uri, std::string token, std::string cert_file, std::string key_file,
+	Server(duckdb::cxx::Context &context, QuackUri uri, std::string token, const ServerTlsConfig &tls,
 	       std::shared_ptr<QuackState> state);
 	~Server();
 

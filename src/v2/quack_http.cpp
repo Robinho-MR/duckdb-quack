@@ -218,26 +218,18 @@ private:
 	bool shutting_down = false;
 };
 
-HttpServer::HttpServer(QuackUri &uri, const std::string &ssl_cert_file, const std::string &ssl_key_file,
+HttpServer::HttpServer(Context &context, QuackUri &uri, const std::optional<ServerCertificate> &certificate,
                        idx_t max_connections, idx_t keep_alive_timeout, Handler handler_p)
     : handler(std::move(handler_p)) {
-	if (uri.Ssl()) {
-		auto cert_file = ssl_cert_file;
-		auto key_file = ssl_key_file;
-		if (cert_file.empty()) {
-			auto directory = tls::DefaultCertificateDirectory();
-			cert_file = tls::CertificateFile(directory);
-			key_file = tls::PrivateKeyFile(directory);
-		}
-		if (!tls::FileExists(cert_file) || !tls::FileExists(key_file)) {
-			tls::GenerateKeys(cert_file, key_file);
-		}
+	if (certificate) {
+		auto &cert_file = certificate->cert_file;
+		auto &key_file = certificate->key_file;
 		server = std::make_unique<http::SSLServer>(cert_file.c_str(), key_file.c_str());
 		if (!server->is_valid()) {
 			throw IOException("Failed to set up TLS for the DuckDB Quack RPC server from certificate " + cert_file +
 			                  " and key " + key_file);
 		}
-		ssl_fingerprint = tls::CertificateFingerprint(cert_file);
+		ssl_fingerprint = tls::CertificateFingerprint(context, cert_file);
 	} else {
 		server = std::make_unique<http::Server>();
 	}
@@ -320,39 +312,69 @@ HttpServer::~HttpServer() {
 //===--------------------------------------------------------------------===//
 namespace tls {
 
-std::string DefaultCertificateDirectory(const std::string &home_directory) {
-	const char *home = home_directory.empty() ? std::getenv("HOME") : home_directory.c_str();
+static constexpr const char *CERTIFICATE_FILE = "server.pem";
+static constexpr const char *PRIVATE_KEY_FILE = "private_key.pem";
+
+static std::string JoinPath(const std::string &directory, const std::string &name) {
 #ifdef _WIN32
-	if (!home) {
-		home = std::getenv("USERPROFILE");
-	}
+	const char separator = '\\';
+#else
+	const char separator = '/';
 #endif
-	if (!home) {
-		throw IOException("Cannot find the home directory for the default certificate directory");
+	if (!directory.empty() && (directory.back() == '/' || directory.back() == separator)) {
+		return directory + name;
 	}
-	auto directory = (std::filesystem::path(home) / ".duckdb" / "extension_data" / "quack").string();
-	CreateDirectories(directory);
+	return directory + separator + name;
+}
+
+//! The given directory, else `<home>/.duckdb/extension_data/quack`; created if missing
+static std::string ResolveCertificateDirectory(FileSystem &fs, const std::string &directory_p) {
+	auto directory = directory_p;
+	if (directory.empty()) {
+		auto home = fs.Expand("~");
+		if (home.empty() || home == "~") {
+			throw IOException("Cannot find the home directory for the default certificate directory");
+		}
+		directory = JoinPath(JoinPath(JoinPath(home, ".duckdb"), "extension_data"), "quack");
+	}
+	fs.CreateDirectory(directory);
 	return directory;
 }
 
-std::string CertificateFile(const std::string &directory) {
-	return (std::filesystem::path(directory) / "server.pem").string();
+//! Whether the pair exists; half of one is an error
+static bool PairExists(FileSystem &fs, const std::string &cert_file, const std::string &key_file) {
+	auto has_cert = fs.Exists(cert_file);
+	auto has_key = fs.Exists(key_file);
+	if (has_cert != has_key) {
+		throw InvalidConfigurationException("Incomplete certificate pair: only \"" + (has_cert ? cert_file : key_file) +
+		                                    "\" exists - remove it to generate a new pair");
+	}
+	return has_cert && has_key;
 }
 
-std::string PrivateKeyFile(const std::string &directory) {
-	return (std::filesystem::path(directory) / "private_key.pem").string();
+static void GenerateKeys(const std::string &cert_filename, const std::string &private_key_filename);
+
+ServerCertificate GetOrGenerate(Context &context, const std::string &directory_p, bool &generated) {
+	auto fs = context.GetFileSystem();
+	auto directory = ResolveCertificateDirectory(fs, directory_p);
+	ServerCertificate result {JoinPath(directory, CERTIFICATE_FILE), JoinPath(directory, PRIVATE_KEY_FILE)};
+	generated = !PairExists(fs, result.cert_file, result.key_file);
+	if (generated) {
+		GenerateKeys(result.cert_file, result.key_file);
+	}
+	return result;
 }
 
-bool FileExists(const std::string &path) {
-	std::error_code ec;
-	return std::filesystem::is_regular_file(path, ec);
-}
-
-void CreateDirectories(const std::string &path) {
-	std::error_code ec;
-	std::filesystem::create_directories(path, ec);
-	if (ec && !std::filesystem::is_directory(path)) {
-		throw IOException("Failed to create directory " + path + ": " + ec.message());
+ServerCertificate Resolve(Context &context, const ServerTlsConfig &config) {
+	switch (config.mode) {
+	case ServerTlsConfig::Mode::CERTIFICATE:
+		return config.certificate;
+	case ServerTlsConfig::Mode::DEFAULT_CERTIFICATE: {
+		bool generated;
+		return GetOrGenerate(context, std::string(), generated);
+	}
+	default:
+		throw InternalException("A server without TLS has no certificate");
 	}
 }
 
@@ -374,7 +396,7 @@ static std::string Fingerprint(X509 *cert) {
 	return result;
 }
 
-std::string CertificateFingerprint(const std::string &cert_filename) {
+std::string CertificateFingerprint(Context &, const std::string &cert_filename) {
 	std::unique_ptr<BIO, void (*)(BIO *)> cert_file {BIO_new_file(cert_filename.c_str(), "rb"), BIO_free_all};
 	if (!cert_file) {
 		throw IOException("Failed to open certificate file " + cert_filename);
@@ -390,7 +412,7 @@ std::string CertificateFingerprint(const std::string &cert_filename) {
 static constexpr int RSA_KEY_LENGTH = 4096;
 static constexpr long DAYS_VALID = 365;
 
-void GenerateKeys(const std::string &cert_filename, const std::string &private_key_filename) {
+static void GenerateKeys(const std::string &cert_filename, const std::string &private_key_filename) {
 	std::unique_ptr<EVP_PKEY_CTX, void (*)(EVP_PKEY_CTX *)> rsa_ctx {EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr),
 	                                                                 EVP_PKEY_CTX_free};
 	if (!rsa_ctx) {

@@ -276,15 +276,19 @@ static void DriveQuery(Session &session, std::shared_ptr<ResultStream> stream, s
 //===--------------------------------------------------------------------===//
 // Server
 //===--------------------------------------------------------------------===//
-Server::Server(Context &context, QuackUri uri_p, std::string token_p, std::string cert_file, std::string key_file,
+Server::Server(Context &context, QuackUri uri_p, std::string token_p, const ServerTlsConfig &tls,
                std::shared_ptr<QuackState> state_p)
     : instance(context.GetInstanceRef()), control(instance.Connect()), uri(std::move(uri_p)), token(std::move(token_p)),
       state(std::move(state_p)) {
 	auto &config = context.GetConfig();
 	auto max_connections = GetUBigintSetting(config, "quack_server_max_connections", 1024);
 	auto keep_alive = GetUBigintSetting(config, "quack_server_keep_alive_timeout", 300);
+	std::optional<ServerCertificate> certificate;
+	if (tls.Enabled()) {
+		certificate = tls::Resolve(context, tls);
+	}
 	http = std::make_unique<HttpServer>(
-	    uri, cert_file, key_file, max_connections, keep_alive,
+	    context, uri, certificate, max_connections, keep_alive,
 	    [this](const std::string &body, const std::string &address) { return Handle(body, address); });
 }
 

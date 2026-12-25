@@ -5,6 +5,7 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -82,26 +83,33 @@ bool TimingSafeEqual(const std::string &a, const std::string &b) {
 	return result == 0;
 }
 
-std::optional<Secret> FindQuackSecret(Context &context, const std::optional<std::string> &name, const std::string &path,
-                                      bool allow_single_secret) {
-	if (name) {
-		if (name->empty()) {
-			throw InvalidInputException("secret cannot be empty");
-		}
-		auto secret = context.GetSecretByName(*name);
-		if (!secret) {
-			throw InvalidInputException("Secret with name \"" + *name + "\" not found");
-		}
-		if (secret->GetType() != QUACK_SECRET_TYPE) {
-			throw InvalidInputException("Secret \"" + *name + "\" has type \"" + secret->GetType() +
-			                            "\" - a secret of type \"quack\" is required");
-		}
-		return secret;
+//! The quack secret of that name; throws when there is none
+static Secret GetNamedQuackSecret(Context &context, const std::string &name) {
+	if (name.empty()) {
+		throw InvalidInputException("secret cannot be empty");
 	}
-	auto match = context.LookupSecret(path, QUACK_SECRET_TYPE);
-	if (match || !allow_single_secret) {
-		return match;
+	auto secret = context.GetSecretByName(name);
+	if (!secret) {
+		throw InvalidInputException("Secret with name \"" + name + "\" not found");
 	}
+	if (secret->GetType() != QUACK_SECRET_TYPE) {
+		throw InvalidInputException("Secret \"" + name + "\" has type \"" + secret->GetType() +
+		                            "\" - a secret of type \"quack\" is required");
+	}
+	return std::move(*secret);
+}
+
+//! The secret that was named, else the one whose scope best matches the address
+static std::optional<Secret> FindQuackSecret(Context &context, const std::optional<std::string> &secret_name,
+                                             const QuackAddress &address) {
+	if (secret_name) {
+		return GetNamedQuackSecret(context, *secret_name);
+	}
+	return context.LookupSecret(address.ToString(), QUACK_SECRET_TYPE);
+}
+
+//! The one quack secret there is, if there is exactly one
+static std::optional<Secret> FindSingleQuackSecret(Context &context) {
 	std::optional<Secret> result;
 	for (auto &secret : context.ListSecrets()) {
 		if (secret.GetType() != QUACK_SECRET_TYPE) {
@@ -113,6 +121,92 @@ std::optional<Secret> FindQuackSecret(Context &context, const std::optional<std:
 		result.emplace(std::move(secret));
 	}
 	return result;
+}
+
+//! The address the secret is scoped to; none when it is scoped to every server only
+static std::optional<QuackAddress> ScopeAddress(const Secret &secret) {
+	std::optional<QuackAddress> result;
+	for (auto &scope : secret.GetScopes()) {
+		auto scope_address = QuackScope(scope).Address();
+		if (!scope_address) {
+			continue;
+		}
+		if (result && *scope_address != *result) {
+			throw InvalidInputException("Secret \"" + secret.GetName() + "\" is scoped to multiple endpoints (" +
+			                            result->ToString() + " and " + scope_address->ToString() +
+			                            ") - specify the URI explicitly to choose one");
+		}
+		result = scope_address;
+	}
+	return result;
+}
+
+QuackAddress ResolveQuackSecret(Context &context, const std::optional<QuackAddress> &address,
+                                const std::optional<std::string> &token, const std::optional<std::string> &secret_name,
+                                std::optional<Secret> &secret) {
+	if (address) {
+		secret = FindQuackSecret(context, secret_name, *address);
+		return *address;
+	}
+	QuackAddress default_address(QuackAddress::DEFAULT_URI);
+	secret = FindQuackSecret(context, secret_name, default_address);
+	if (!secret) {
+		// nothing for the default address: a quack secret that is the only one is taken to be the default
+		secret = FindSingleQuackSecret(context);
+	}
+	if (!secret) {
+		return default_address;
+	}
+	auto scope_address = ScopeAddress(*secret);
+	return scope_address ? *scope_address : default_address;
+}
+
+bool TryResolveToken(const std::optional<std::string> &token, const std::optional<std::string> &secret_name,
+                     const std::optional<Secret> &secret, std::string &result) {
+	if (token && secret_name) {
+		throw InvalidInputException("Cannot specify both token and secret - the secret supplies the token");
+	}
+	if (token) {
+		result = *token;
+		return true;
+	}
+	if (secret) {
+		result = GetSecretToken(*secret);
+		return true;
+	}
+	return false;
+}
+
+QuackUri ResolveClientEndpoint(Context &context, const std::optional<QuackAddress> &passed_address,
+                               const QuackClientParameters &parameters, std::string &token, QuackHeaders &headers) {
+	// the one secret that supplies whatever was not passed, and the address if none was passed
+	std::optional<Secret> secret;
+	auto address = ResolveQuackSecret(context, passed_address, parameters.token, parameters.secret, secret);
+	if (!TryResolveToken(parameters.token, parameters.secret, secret, token)) {
+		throw InvalidInputException("Could not find a Quack authentication token");
+	}
+	std::string fingerprint;
+	if (parameters.ssl_fingerprint) {
+		fingerprint = *parameters.ssl_fingerprint;
+	} else if (secret) {
+		fingerprint = GetSecretFingerprint(*secret);
+	}
+	// from the same secret as the token and the pin: the token of one secret must not travel with the headers of
+	// another
+	headers = secret ? GetSecretExtraHeaders(*secret) : QuackHeaders();
+	// a pin only makes sense over TLS, so it turns TLS on, wherever it came from
+	if (!fingerprint.empty()) {
+		if (parameters.disable_ssl && *parameters.disable_ssl) {
+			throw InvalidInputException("ssl_fingerprint pins the server's TLS certificate and cannot be combined "
+			                            "with disable_ssl");
+		}
+		QuackUri uri(address, true);
+		uri.SetSslFingerprint(fingerprint);
+		return uri;
+	}
+	// no encryption on localhost and TLS elsewhere, unless disable_ssl says otherwise
+	auto ssl = parameters.disable_ssl ? !*parameters.disable_ssl : !address.IsLocal();
+	return QuackUri(address, ssl);
 }
 
 std::string GetSecretToken(const Secret &secret) {
@@ -131,25 +225,17 @@ std::string GetSecretFingerprint(const Secret &secret) {
 	return fingerprint->ToText();
 }
 
-std::optional<std::string> GetSecretEndpoint(const Secret &secret) {
-	std::optional<QuackUri> endpoint;
-	for (auto &scope : secret.GetScopes()) {
-		auto trimmed = Trim(scope);
-		if (trimmed.empty() || trimmed == "quack:" || trimmed == "quack://") {
-			continue;
-		}
-		QuackUri scope_uri(trimmed, false);
-		if (endpoint && scope_uri.CanonicalUri() != endpoint->CanonicalUri()) {
-			throw InvalidInputException("Secret \"" + secret.GetName() + "\" is scoped to multiple endpoints (" +
-			                            endpoint->Uri() + " and " + scope_uri.Uri() +
-			                            ") - specify the URI explicitly to choose one");
-		}
-		endpoint = scope_uri;
+QuackHeaders GetSecretExtraHeaders(const Secret &secret) {
+	QuackHeaders result;
+	auto headers = secret.GetValue("extra_http_headers");
+	if (!headers || headers->IsNull()) {
+		return result;
 	}
-	if (!endpoint) {
-		return std::nullopt;
+	// a MAP value lists its keys and values alternating
+	for (idx_t i = 0; i + 1 < headers->GetChildCount(); i += 2) {
+		result.emplace_back(headers->GetChild(i).ToText(), headers->GetChild(i + 1).ToText());
 	}
-	return endpoint->Uri();
+	return result;
 }
 
 //! The value of a named argument, or none when it is NULL (the default of every
@@ -405,30 +491,23 @@ static void QuackQueryBind(TableFunction::BindInput &input) {
 	auto uri_text = RequireString(input, 0, "quack_query URI and query parameters cannot be NULL");
 	auto sql = RequireString(input, 1, "quack_query URI and query parameters cannot be NULL");
 	auto &context = input.GetContext();
-	QuackUri initial(uri_text);
-	auto enable_ssl = !initial.IsLocal();
-	auto disable_ssl = NamedArg(input, "disable_ssl");
-	if (disable_ssl) {
-		enable_ssl = !disable_ssl->Get<bool>();
+	QuackAddress address(uri_text);
+	QuackClientParameters parameters;
+	if (auto token = NamedArg(input, "token")) {
+		parameters.token = token->ToText();
 	}
-	auto fingerprint = NamedArg(input, "ssl_fingerprint");
-	if (fingerprint) {
-		if (!enable_ssl && disable_ssl) {
-			throw InvalidInputException("ssl_fingerprint pins the server's TLS "
-			                            "certificate and cannot be combined "
-			                            "with disable_ssl");
-		}
-		enable_ssl = true;
+	if (auto disable_ssl = NamedArg(input, "disable_ssl")) {
+		parameters.disable_ssl = disable_ssl->Get<bool>();
 	}
-	QuackUri uri(initial.Uri(), enable_ssl);
-	if (fingerprint) {
-		uri.SetSslFingerprint(fingerprint->ToText());
+	if (auto fingerprint = NamedArg(input, "ssl_fingerprint")) {
+		parameters.ssl_fingerprint = fingerprint->ToText();
 	}
-	auto token = NamedArg(input, "token");
+	std::string token;
+	QuackHeaders headers;
+	auto uri = ResolveClientEndpoint(context, address, parameters, token, headers);
 	auto client_id = ClientConnection::ResolveClientId(context, PassedArg(input, "client_id"));
 	auto heartbeat = ClientConnection::ResolveHeartbeatTimeout(context, PassedArg(input, "heartbeat_timeout"));
-	auto connection =
-	    ClientConnection::Connect(context, uri, token ? token->ToText() : std::string(), client_id, heartbeat);
+	auto connection = ClientConnection::Connect(context, uri, token, std::move(headers), client_id, heartbeat);
 	BindRemoteQuery(input, std::move(connection), sql, nullptr, false);
 }
 
@@ -545,8 +624,7 @@ static void ClientScanExec(TableFunction::ExecInput &input) {
 struct ServeBindData {
 	QuackUri uri;
 	std::string token;
-	std::string cert_file;
-	std::string key_file;
+	ServerTlsConfig tls;
 	bool create_secret = false;
 };
 
@@ -573,9 +651,36 @@ static void SizeOutput(DataChunk &output, idx_t rows) {
 	}
 }
 
-//! The default of quack_serve's listen_uri: an omitted argument listens on
-//! quack:localhost, a NULL one is an error
+//! The default of quack_serve's listen_uri: an omitted argument lets the secret decide, a NULL one is an error
 static constexpr const char *SERVE_DEFAULT_URI_SENTINEL = "\x01quack_serve default";
+
+static ServerTlsConfig ServeTls(Context &context, const std::optional<Value> &cert, const std::optional<Value> &key,
+                                const std::optional<bool> &disable_ssl, const QuackAddress &address) {
+	auto cert_file = cert ? cert->ToText() : std::string();
+	auto key_file = key ? key->ToText() : std::string();
+	if (cert_file.empty() != key_file.empty()) {
+		throw InvalidInputException("ssl_cert_file and ssl_key_file must be specified together");
+	}
+	ServerTlsConfig result;
+	if (!cert_file.empty()) {
+		if (disable_ssl && *disable_ssl) {
+			throw InvalidInputException("ssl_cert_file and ssl_key_file serve over HTTPS and cannot be combined "
+			                            "with disable_ssl");
+		}
+		auto fs = context.GetFileSystem();
+		for (auto &file : {cert_file, key_file}) {
+			if (!fs.Exists(file)) {
+				throw InvalidInputException("Certificate file \"" + file + "\" does not exist");
+			}
+		}
+		result.mode = ServerTlsConfig::Mode::CERTIFICATE;
+		result.certificate = ServerCertificate {cert_file, key_file};
+		return result;
+	}
+	auto ssl = disable_ssl ? !*disable_ssl : !address.IsLocal();
+	result.mode = ssl ? ServerTlsConfig::Mode::DEFAULT_CERTIFICATE : ServerTlsConfig::Mode::DISABLED;
+	return result;
+}
 
 static void ServeBind(TableFunction::BindInput &input) {
 	auto &context = input.GetContext();
@@ -583,79 +688,50 @@ static void ServeBind(TableFunction::BindInput &input) {
 	if (uri_arg.IsNull()) {
 		throw InvalidInputException("Invalid listen string specified");
 	}
-	std::string listen_uri = uri_arg.ToText();
-	bool explicit_uri = listen_uri != SERVE_DEFAULT_URI_SENTINEL;
-	if (!explicit_uri) {
-		listen_uri = "quack:localhost";
-	} else if (listen_uri.empty()) {
-		throw InvalidInputException("Invalid listen string specified");
-	}
-	auto allow_other = NamedArg(input, "allow_other_hostname");
-	auto token = NamedArg(input, "token");
-	auto secret_name = PassedArg(input, "secret");
-	if (secret_name && secret_name->IsNull()) {
-		throw InvalidInputException("secret cannot be NULL");
-	}
-	if (token && secret_name) {
-		throw InvalidInputException("Cannot specify both token and secret - the secret supplies the token");
-	}
-	auto lookup = explicit_uri ? QuackUri(listen_uri).CanonicalUri() : listen_uri;
-	auto secret = FindQuackSecret(
-	    context, secret_name ? std::optional<std::string>(secret_name->ToText()) : std::nullopt, lookup, !explicit_uri);
-	ServeBindData bind;
-	auto create_secret = NamedArg(input, "create_secret_if_not_exists");
-	bind.create_secret = create_secret && create_secret->Get<bool>() && !secret_name && !secret;
-	if (secret && !explicit_uri) {
-		auto endpoint = GetSecretEndpoint(*secret);
-		if (endpoint) {
-			listen_uri = *endpoint;
+	std::optional<QuackAddress> address;
+	auto listen_uri = uri_arg.ToText();
+	if (listen_uri != SERVE_DEFAULT_URI_SENTINEL) {
+		if (listen_uri.empty()) {
+			throw InvalidInputException("Invalid listen string specified");
 		}
+		address = QuackAddress(listen_uri);
 	}
-	QuackUri initial(listen_uri);
-	auto enable_ssl = !initial.IsLocal();
-	auto disable_ssl = NamedArg(input, "disable_ssl");
-	if (disable_ssl) {
-		enable_ssl = !disable_ssl->Get<bool>();
+	// a NULL option counts as not passed
+	auto allow_other = NamedArg(input, "allow_other_hostname");
+	std::optional<std::string> token;
+	if (auto value = NamedArg(input, "token")) {
+		token = value->ToText();
 	}
-	bind.uri = QuackUri(listen_uri, enable_ssl);
-	if (!(allow_other && allow_other->Get<bool>()) && !bind.uri.IsLocal()) {
+	std::optional<std::string> secret_name;
+	if (auto value = NamedArg(input, "secret")) {
+		secret_name = value->ToText();
+	}
+	std::optional<bool> disable_ssl;
+	if (auto value = NamedArg(input, "disable_ssl")) {
+		disable_ssl = value->Get<bool>();
+	}
+	auto create_secret = NamedArg(input, "create_secret_if_not_exists");
+
+	// the secret that supplies the token, and the address to listen on if none was passed
+	std::optional<Secret> secret;
+	auto resolved = ResolveQuackSecret(context, address, token, secret_name, secret);
+	ServeBindData bind;
+	if (!TryResolveToken(token, secret_name, secret, bind.token)) {
+		bind.token = RandomToken();
+	}
+	bind.tls =
+	    ServeTls(context, NamedArg(input, "ssl_cert_file"), NamedArg(input, "ssl_key_file"), disable_ssl, resolved);
+	if (!resolved.IsLocal() && !(allow_other && allow_other->Get<bool>())) {
 		throw InvalidInputException("Only localhost is allowed as a Quack RPC hostname by default, set "
 		                            "allow_other_hostname=true to override. "
 		                            "We strongly recommend reverse-proxying the Quack RPC when making it "
 		                            "publicly available.");
 	}
-	auto cert = NamedArg(input, "ssl_cert_file");
-	auto key = NamedArg(input, "ssl_key_file");
-	if (cert.has_value() != key.has_value()) {
-		throw InvalidInputException("ssl_cert_file and ssl_key_file must be specified together");
-	}
-	if (cert) {
-		if (!enable_ssl) {
-			throw InvalidInputException("ssl_cert_file and ssl_key_file only apply when serving over HTTPS");
-		}
-		bind.cert_file = cert->ToText();
-		bind.key_file = key->ToText();
-		for (auto &file : {bind.cert_file, bind.key_file}) {
-			if (file.empty() || !tls::FileExists(file)) {
-				throw InvalidInputException("TLS file \"" + file + "\" does not exist");
-			}
-		}
-	} else if (enable_ssl) {
-		// the default pair, generated when missing
-		auto directory = tls::DefaultCertificateDirectory(GetStringSetting(context.GetConfig(), "home_directory", ""));
-		bind.cert_file = tls::CertificateFile(directory);
-		bind.key_file = tls::PrivateKeyFile(directory);
-	}
-	if (token) {
-		bind.token = token->ToText();
-	} else if (secret) {
-		bind.token = GetSecretToken(*secret);
-	} else {
-		bind.token = RandomToken();
-	}
 	if (bind.token.size() < 4) {
 		throw InvalidInputException("Quack server token must be at least 4 characters long");
 	}
+	bind.uri = QuackUri(resolved, bind.tls.Enabled());
+	bind.create_secret = create_secret && create_secret->Get<bool>() && !secret_name && !secret;
 	auto varchar = context.GetFactory().ParseType("VARCHAR");
 	input.AddResultColumn("listen_uri", varchar);
 	input.AddResultColumn("listen_url", varchar);
@@ -670,24 +746,26 @@ static void ServeExec(TableFunction::ExecInput &input) {
 	auto &bind = input.GetBindData<ServeBindData>();
 	auto &state = *input.GetUserData<QuackStateRef>().state;
 	auto &context = input.GetContext();
-	auto server = std::make_shared<Server>(context, bind.uri, bind.token, bind.cert_file, bind.key_file,
-	                                       input.GetUserData<QuackStateRef>().state);
+	auto server =
+	    std::make_shared<Server>(context, bind.uri, bind.token, bind.tls, input.GetUserData<QuackStateRef>().state);
 	{
 		std::lock_guard<std::mutex> guard(state.lock);
+		// keyed by the address the server ended up on, which differs from the requested one for port 0
 		for (auto &existing : state.servers) {
-			if (existing->ListenUri().CanonicalUri() == server->ListenUri().CanonicalUri()) {
-				throw InvalidInputException("Server already exists for " + server->ListenUri().CanonicalUri());
+			if (existing->ListenUri().Address() == server->ListenUri().Address()) {
+				throw InvalidInputException("Server already exists for " + server->ListenUri().Uri());
 			}
 		}
 		state.servers.push_back(server);
 	}
 	if (bind.create_secret) {
+		// only once the server is actually up: a token that never made it onto a socket is not worth persisting
 		auto secret = Secret::Create(context.GetFactory());
 		secret.SetType(QUACK_SECRET_TYPE)
 		    .SetName("__default_quack")
 		    .SetProvider("config")
 		    .SetPersistType("PERSISTENT")
-		    .AddScope("quack:")
+		    .AddScope(QuackScope::ALL_SERVERS)
 		    .SetValue("token", Value::Create(context.GetFactory(), varchar_t(bind.token)))
 		    .AddRedactedKey("token");
 		context.CreateSecret(secret, SecretOnConflict::KEEP);
@@ -701,7 +779,7 @@ static void ServeExec(TableFunction::ExecInput &input) {
 }
 
 struct StopBindData {
-	QuackUri uri;
+	QuackAddress address;
 };
 
 static void ClearCacheBind(TableFunction::BindInput &input) {
@@ -718,7 +796,7 @@ static void StopBind(TableFunction::BindInput &input) {
 		throw InvalidInputException("Invalid listen string specified");
 	}
 	input.AddResultColumn("status", input.GetContext().GetFactory().ParseType("VARCHAR"));
-	input.SetBindData<StopBindData>(StopBindData {QuackUri(uri, true)});
+	input.SetBindData<StopBindData>(StopBindData {QuackAddress(uri)});
 }
 
 static void StopExec(TableFunction::ExecInput &input) {
@@ -731,7 +809,7 @@ static void StopExec(TableFunction::ExecInput &input) {
 	{
 		std::lock_guard<std::mutex> guard(state.lock);
 		for (auto it = state.servers.begin(); it != state.servers.end(); ++it) {
-			if ((*it)->ListenUri().CanonicalUri() == bind.uri.CanonicalUri()) {
+			if ((*it)->ListenUri().Address() == bind.address) {
 				server = *it;
 				state.servers.erase(it);
 				break;
@@ -745,11 +823,23 @@ static void StopExec(TableFunction::ExecInput &input) {
 		// its teardown waits for: destroy it off this thread, which must not keep a
 		// reference
 		std::thread([doomed = std::move(server)]() mutable { doomed.reset(); }).detach();
-		output.GetVector(0).AssignString(0, "Stopped listening on " + bind.uri.Uri());
+		output.GetVector(0).AssignString(0, "Stopped listening on " + bind.address.ToString());
 	} else {
-		output.GetVector(0).AssignString(0, "No server found listening on " + bind.uri.Uri());
+		output.GetVector(0).AssignString(0, "No server found listening on " + bind.address.ToString());
 	}
 	output.GetVector(0).SetSize(1);
+}
+
+//! The rows of a listing function, taken at the start of each execution and emitted a chunk at a time
+template <class T>
+struct ListingState {
+	std::vector<T> rows;
+	idx_t offset = 0;
+};
+
+static std::vector<std::shared_ptr<Server>> ListServers(QuackState &state) {
+	std::lock_guard<std::mutex> guard(state.lock);
+	return state.servers;
 }
 
 static void ServerListBind(TableFunction::BindInput &input) {
@@ -762,21 +852,20 @@ static void ServerListBind(TableFunction::BindInput &input) {
 	input.AddResultColumn("info", factory.ParseType("MAP(VARCHAR, VARCHAR)"));
 }
 
+static void ServerListInit(TableFunction::InitGlobalInput &input) {
+	ListingState<std::shared_ptr<Server>> state;
+	state.rows = ListServers(*input.GetUserData<QuackStateRef>().state);
+	input.SetGlobalState<ListingState<std::shared_ptr<Server>>>(std::move(state));
+}
+
 static void ServerListExec(TableFunction::ExecInput &input) {
-	if (!ClaimOnce(input)) {
-		return;
-	}
-	auto &state = *input.GetUserData<QuackStateRef>().state;
+	auto &global = input.GetGlobalState<ListingState<std::shared_ptr<Server>>>();
 	auto &factory = input.GetContext().GetFactory();
-	std::vector<std::shared_ptr<Server>> servers;
-	{
-		std::lock_guard<std::mutex> guard(state.lock);
-		servers = state.servers;
-	}
 	auto output = input.GetOutputChunk();
-	SizeOutput(output, servers.size());
-	idx_t row = 0;
-	for (auto &server : servers) {
+	auto count = std::min<idx_t>(output.GetCapacity(), global.rows.size() - global.offset);
+	SizeOutput(output, count);
+	for (idx_t row = 0; row < count; row++) {
+		auto &server = global.rows[global.offset + row];
 		auto &uri = server->ListenUri();
 		output.GetVector(0).AssignString(row, uri.Uri());
 		output.GetVector(1).AssignString(row, uri.Http());
@@ -794,12 +883,13 @@ static void ServerListExec(TableFunction::ExecInput &input) {
 			add("ssl_fingerprint", server->SslFingerprint());
 		}
 		output.GetVector(5).SetValue(row, Value::CreateMap(factory, info));
-		row++;
 	}
-	output.GetVector(0).SetSize(row);
+	global.offset += count;
+	output.GetVector(0).SetSize(count);
 }
 
 struct GenerateKeysBindData {
+	//! Empty for the default directory
 	std::string directory;
 };
 
@@ -811,9 +901,6 @@ static void GenerateKeysBind(TableFunction::BindInput &input) {
 		if (bind.directory.empty()) {
 			throw InvalidInputException("Invalid certificate directory specified");
 		}
-	} else {
-		bind.directory =
-		    tls::DefaultCertificateDirectory(GetStringSetting(input.GetContext().GetConfig(), "home_directory", ""));
 	}
 	auto varchar = input.GetContext().GetFactory().ParseType("VARCHAR");
 	for (auto name : {"cert_file", "key_file", "fingerprint", "status"}) {
@@ -822,34 +909,26 @@ static void GenerateKeysBind(TableFunction::BindInput &input) {
 	input.SetBindData<GenerateKeysBindData>(std::move(bind));
 }
 
+static std::string ParentDirectory(const std::string &path) {
+	auto pos = path.find_last_of("/\\");
+	return pos == std::string::npos ? std::string() : path.substr(0, pos);
+}
+
 static void GenerateKeysExec(TableFunction::ExecInput &input) {
 	if (!ClaimOnce(input)) {
 		return;
 	}
-	auto directory = input.GetBindData<GenerateKeysBindData>().directory;
-	if (directory.empty()) {
-		directory = tls::DefaultCertificateDirectory();
-	} else {
-		tls::CreateDirectories(directory);
-	}
-	auto cert_file = tls::CertificateFile(directory);
-	auto key_file = tls::PrivateKeyFile(directory);
+	auto &context = input.GetContext();
+	bool generated;
+	auto certificate = tls::GetOrGenerate(context, input.GetBindData<GenerateKeysBindData>().directory, generated);
 	auto output = input.GetOutputChunk();
 	SizeOutput(output, 1);
-	output.GetVector(0).AssignString(0, cert_file);
-	output.GetVector(1).AssignString(0, key_file);
-	if (tls::FileExists(cert_file) || tls::FileExists(key_file)) {
-		if (tls::FileExists(cert_file)) {
-			output.GetVector(2).AssignString(0, tls::CertificateFingerprint(cert_file));
-		} else {
-			output.GetVector(2).SetNull(0);
-		}
-		output.GetVector(3).AssignString(0, "Key file(s) exist in " + directory + " - remove to recreate them");
-	} else {
-		tls::GenerateKeys(cert_file, key_file);
-		output.GetVector(2).AssignString(0, tls::CertificateFingerprint(cert_file));
-		output.GetVector(3).AssignString(0, "Key files generated in " + directory);
-	}
+	output.GetVector(0).AssignString(0, certificate.cert_file);
+	output.GetVector(1).AssignString(0, certificate.key_file);
+	output.GetVector(2).AssignString(0, tls::CertificateFingerprint(context, certificate.cert_file));
+	auto directory = ParentDirectory(certificate.cert_file);
+	output.GetVector(3).AssignString(0, generated ? "Key files generated in " + directory
+	                                              : "Key file(s) exist in " + directory + " - remove to recreate them");
 	output.GetVector(0).SetSize(1);
 }
 
@@ -880,55 +959,49 @@ static void ActiveConnectionsBind(TableFunction::BindInput &input) {
 	input.AddResultColumn("query_started_at", factory.ParseType("TIMESTAMP"));
 }
 
-static void ActiveConnectionsExec(TableFunction::ExecInput &input) {
-	if (!ClaimOnce(input)) {
-		return;
-	}
-	auto &state = *input.GetUserData<QuackStateRef>().state;
-	auto &factory = input.GetContext().GetFactory();
-	std::vector<std::shared_ptr<Server>> servers;
-	{
-		std::lock_guard<std::mutex> guard(state.lock);
-		servers = state.servers;
-	}
-	std::vector<std::pair<std::string, ConnectionSnapshot>> rows;
-	for (auto &server : servers) {
+using ConnectionRow = std::pair<std::string, ConnectionSnapshot>;
+
+static void ActiveConnectionsInit(TableFunction::InitGlobalInput &input) {
+	ListingState<ConnectionRow> state;
+	for (auto &server : ListServers(*input.GetUserData<QuackStateRef>().state)) {
 		for (auto &snapshot : server->Snapshot()) {
-			rows.emplace_back(server->ListenUri().CanonicalUri(), std::move(snapshot));
+			state.rows.emplace_back(server->ListenUri().Uri(), std::move(snapshot));
 		}
 	}
+	input.SetGlobalState<ListingState<ConnectionRow>>(std::move(state));
+}
+
+static void ActiveConnectionsExec(TableFunction::ExecInput &input) {
+	auto &global = input.GetGlobalState<ListingState<ConnectionRow>>();
+	auto &factory = input.GetContext().GetFactory();
 	auto output = input.GetOutputChunk();
-	if (rows.size() > output.GetCapacity()) {
-		rows.resize(output.GetCapacity());
-	}
-	SizeOutput(output, rows.size());
-	idx_t row = 0;
-	for (auto &entry : rows) {
+	auto count = std::min<idx_t>(output.GetCapacity(), global.rows.size() - global.offset);
+	SizeOutput(output, count);
+	for (idx_t row = 0; row < count; row++) {
+		auto &entry = global.rows[global.offset + row];
 		auto &snapshot = entry.second;
-		{
-			output.GetVector(0).AssignString(row, entry.first);
-			output.GetVector(1).AssignString(row, snapshot.connection_id);
-			output.GetVector(2).AssignString(row, snapshot.sql_query);
-			output.GetVector(3).AssignString(row, QueryStateName(snapshot.query_state));
-			if (snapshot.client_id_hash.empty()) {
-				output.GetVector(4).SetNull(row);
-			} else {
-				output.GetVector(4).AssignString(row, snapshot.client_id_hash);
-			}
-			if (snapshot.cached_rows) {
-				output.GetVector(5).SetValue(row, Value::Create(factory, int64_t(*snapshot.cached_rows)));
-			} else {
-				output.GetVector(5).SetNull(row);
-			}
-			if (snapshot.query_state == QueryState::IDLE) {
-				output.GetVector(6).SetNull(row);
-			} else {
-				output.GetVector(6).SetValue(row, Value::Create(factory, timestamp_t {snapshot.query_started_at_us}));
-			}
-			row++;
+		output.GetVector(0).AssignString(row, entry.first);
+		output.GetVector(1).AssignString(row, snapshot.connection_id);
+		output.GetVector(2).AssignString(row, snapshot.sql_query);
+		output.GetVector(3).AssignString(row, QueryStateName(snapshot.query_state));
+		if (snapshot.client_id_hash.empty()) {
+			output.GetVector(4).SetNull(row);
+		} else {
+			output.GetVector(4).AssignString(row, snapshot.client_id_hash);
+		}
+		if (snapshot.cached_rows) {
+			output.GetVector(5).SetValue(row, Value::Create(factory, int64_t(*snapshot.cached_rows)));
+		} else {
+			output.GetVector(5).SetNull(row);
+		}
+		if (snapshot.query_state == QueryState::IDLE) {
+			output.GetVector(6).SetNull(row);
+		} else {
+			output.GetVector(6).SetValue(row, Value::Create(factory, timestamp_t {snapshot.query_started_at_us}));
 		}
 	}
-	output.GetVector(0).SetSize(row);
+	global.offset += count;
+	output.GetVector(0).SetSize(count);
 }
 
 struct CancelBindData {
@@ -1021,7 +1094,7 @@ static void UriParserExec(ScalarFunction::ExecInput &input) {
 	result.SetSize(input.GetRowCount());
 	auto &factory = input.GetContext().GetFactory();
 	for (idx_t row = 0; row < input.GetRowCount(); row++) {
-		QuackUri parsed(uris.GetValue(row).ToText(), ssl.GetValue(row).Get<bool>());
+		QuackUri parsed(QuackAddress(uris.GetValue(row).ToText()), ssl.GetValue(row).Get<bool>());
 		std::vector<std::pair<std::string, Value>> fields;
 		fields.emplace_back("host", Value::Create(factory, varchar_t(parsed.Host())));
 		fields.emplace_back("port", Value::Create(factory, parsed.Port()));
@@ -1038,13 +1111,23 @@ static void UriParserExec(ScalarFunction::ExecInput &input) {
 static void CreateQuackSecret(SecretFunction::CreateInput &input) {
 	auto &statement = input.GetInput();
 	auto &output = input.GetOutput();
+	// scopes are stored in their canonical spelling, so that they match however they were written
+	output.ClearScopes();
+	for (auto &scope : statement.GetScopes()) {
+		output.AddScope(QuackScope(scope).ToString());
+	}
+	if (output.GetScopes().empty()) {
+		output.AddScope(QuackScope::ALL_SERVERS);
+	}
 	for (auto &key : statement.GetKeys()) {
 		auto value = statement.GetValue(key);
-		if (!value) {
+		// an option that is NULL is not stored
+		if (!value || value->IsNull()) {
 			continue;
 		}
 		auto lower = Lower(key);
 		if (lower == "ssl_fingerprint") {
+			// normalized here, so that a typo fails at CREATE SECRET
 			output.SetValue(lower, Value::Create(input.GetContext().GetFactory(),
 			                                     varchar_t(QuackUri::NormalizeFingerprint(value->ToText()))));
 		} else if (lower == "token" || lower == "extra_http_headers") {
@@ -1052,9 +1135,6 @@ static void CreateQuackSecret(SecretFunction::CreateInput &input) {
 		} else {
 			throw InvalidInputException("Unknown named parameter for quack secret: " + lower);
 		}
-	}
-	if (output.GetScopes().empty()) {
-		output.AddScope("quack:");
 	}
 	output.AddRedactedKey("token");
 }
@@ -1183,7 +1263,7 @@ void RegisterQuackFunctions(Extension &extension, Factory &factory, const std::s
 	auto list = TableFunction::Create(factory);
 	list.SetName("quack_server_list")
 	    .SetBindCallback(ServerListBind)
-	    .SetInitGlobalCallback(OnceInit)
+	    .SetInitGlobalCallback(ServerListInit)
 	    .SetExecCallback(ServerListExec);
 	list.SetUserData<QuackStateRef>(QuackStateRef {state});
 	extension.Register(list);
@@ -1199,7 +1279,7 @@ void RegisterQuackFunctions(Extension &extension, Factory &factory, const std::s
 	auto active = TableFunction::Create(factory);
 	active.SetName("quack_active_connections")
 	    .SetBindCallback(ActiveConnectionsBind)
-	    .SetInitGlobalCallback(OnceInit)
+	    .SetInitGlobalCallback(ActiveConnectionsInit)
 	    .SetExecCallback(ActiveConnectionsExec);
 	active.SetUserData<QuackStateRef>(QuackStateRef {state});
 	extension.Register(active);

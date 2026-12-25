@@ -19,22 +19,6 @@ std::vector<LogicalType> DecodeTypes(const Message &response) {
 	return types;
 }
 
-static std::vector<std::pair<std::string, std::string>> ExtraHeaders(const std::optional<Secret> &secret) {
-	std::vector<std::pair<std::string, std::string>> result;
-	if (!secret) {
-		return result;
-	}
-	auto headers = secret->GetValue("extra_http_headers");
-	if (!headers || headers->IsNull()) {
-		return result;
-	}
-	// a MAP value lists its keys and values alternating
-	for (idx_t i = 0; i + 1 < headers->GetChildCount(); i += 2) {
-		result.emplace_back(headers->GetChild(i).ToText(), headers->GetChild(i + 1).ToText());
-	}
-	return result;
-}
-
 void ClientConnection::ValidateClientId(const std::string &client_id) {
 	if (!client_id.empty() && client_id.size() < 4) {
 		throw InvalidInputException("client_id must be at least 4 characters long");
@@ -75,26 +59,13 @@ idx_t ClientConnection::ResolveHeartbeatTimeout(Context &context, const std::opt
 }
 
 std::shared_ptr<ClientConnection> ClientConnection::Connect(Context &context, QuackUri uri, std::string token,
-                                                            std::string client_id, idx_t heartbeat_timeout_seconds) {
+                                                            QuackHeaders headers, std::string client_id,
+                                                            idx_t heartbeat_timeout_seconds) {
 	ValidateClientId(client_id);
 	ValidateHeartbeatTimeout(heartbeat_timeout_seconds);
-	// the secret scoped to the endpoint supplies what the caller did not: the
-	// token and the pinned certificate
-	auto secret = FindQuackSecret(context, std::nullopt, uri.CanonicalUri(), false);
-	if (secret) {
-		if (token.empty()) {
-			token = GetSecretToken(*secret);
-		}
-		auto fingerprint = GetSecretFingerprint(*secret);
-		if (uri.SslFingerprint().empty() && !fingerprint.empty()) {
-			uri.SetSslFingerprint(fingerprint);
-			uri.SetSsl(true);
-		}
-	}
 	if (token.empty()) {
 		throw InvalidInputException("Could not find a Quack authentication token");
 	}
-	auto headers = ExtraHeaders(secret);
 	HttpTransport transport(uri, QUACK_HTTP_TIMEOUT_SECONDS, headers);
 	Message request(MessageType::CONNECTION_REQUEST);
 	request.auth_string = token;
@@ -166,6 +137,7 @@ ClientConnection::~ClientConnection() {
 		record.connection_id = connection_id;
 		record.server = uri.Http();
 		record.http_sent = true;
+		record.http_headers = headers;
 		record.http_start_micros = http_start;
 		record.http_duration_us = QuackEpochMicros() - http_start;
 		record.http_body_length = body.size();
@@ -280,6 +252,7 @@ Message ClientConnection::Request(Message request, Context *context, RequestLogR
 			record.error = response.error_message;
 		}
 		record.http_sent = true;
+		record.http_headers = headers;
 		record.http_start_micros = http_start;
 		record.http_duration_us = http_duration_us;
 		record.http_body_length = body.size();

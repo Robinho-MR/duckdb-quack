@@ -122,7 +122,16 @@ static std::string HttpLogMessage(Factory &factory, const RequestLogRecord &reco
 	request.emplace_back("duration_ms", Value::Create(factory, int64_t(record.http_duration_us / 1000)));
 	request.emplace_back("duration_us", Value::Create(factory, int64_t(record.http_duration_us)));
 	request.emplace_back("request_body_length", Value::Create(factory, uint64_t(record.http_body_length)));
-	request.emplace_back("headers", Value::CreateMap(factory, varchar, varchar));
+	if (record.http_headers.empty()) {
+		request.emplace_back("headers", Value::CreateMap(factory, varchar, varchar));
+	} else {
+		std::vector<std::pair<Value, Value>> headers;
+		for (auto &header : record.http_headers) {
+			headers.emplace_back(Value::Create(factory, varchar_t(header.first)),
+			                     Value::Create(factory, varchar_t(header.second)));
+		}
+		request.emplace_back("headers", Value::CreateMap(factory, headers));
+	}
 	// a POST that did not get a 200 throws before it is logged
 	std::vector<std::pair<std::string, Value>> response;
 	response.emplace_back("status", Value::Create(factory, varchar_t("OK_200")));

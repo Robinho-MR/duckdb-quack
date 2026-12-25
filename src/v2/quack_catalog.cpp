@@ -619,55 +619,31 @@ static std::shared_ptr<ClientConnection> ConnectForAttach(VirtualCatalog::Attach
 	}
 	auto path = std::string(input.GetPath());
 	auto uri = path.rfind("quack:", 0) == 0 ? path : "quack:" + path;
-	auto token = Option(input, "token");
-	auto secret_name = Option(input, "secret");
-	if (token && secret_name) {
-		throw InvalidInputException("Cannot specify both token and secret - the secret supplies the token");
+	// without a host the secret decides where to connect
+	std::optional<QuackAddress> address;
+	if (!IsBarePath(path) && !IsBarePath(uri)) {
+		address = QuackAddress(uri);
 	}
-	auto bare = IsBarePath(path) || IsBarePath(uri);
-	std::optional<Secret> secret;
-	if (!token && (secret_name || bare)) {
-		secret =
-		    FindQuackSecret(context, secret_name ? std::optional<std::string>(secret_name->ToText()) : std::nullopt,
-		                    bare ? "quack:" : uri, bare);
+	auto &factory = context.GetFactory();
+	QuackClientParameters parameters;
+	if (auto token = Option(input, "token")) {
+		parameters.token = token->ToText();
 	}
-	if (bare) {
-		auto endpoint = secret ? GetSecretEndpoint(*secret) : std::nullopt;
-		uri = endpoint ? *endpoint : "quack:localhost";
+	if (auto secret = Option(input, "secret")) {
+		parameters.secret = secret->ToText();
 	}
-	QuackUri initial(uri);
-	auto enable_ssl = !initial.IsLocal();
-	auto disable_ssl = Option(input, "disable_ssl");
-	if (disable_ssl) {
-		enable_ssl = !disable_ssl->Cast(context.GetFactory(), context.GetFactory().ParseType("BOOLEAN")).Get<bool>();
+	if (auto disable_ssl = Option(input, "disable_ssl")) {
+		parameters.disable_ssl = disable_ssl->Cast(factory, factory.ParseType("BOOLEAN")).Get<bool>();
 	}
-	std::string fingerprint;
-	if (auto option = Option(input, "ssl_fingerprint")) {
-		fingerprint = option->ToText();
-	} else if (secret) {
-		fingerprint = GetSecretFingerprint(*secret);
+	if (auto fingerprint = Option(input, "ssl_fingerprint")) {
+		parameters.ssl_fingerprint = fingerprint->ToText();
 	}
-	if (!fingerprint.empty()) {
-		if (!enable_ssl && disable_ssl) {
-			throw InvalidInputException("ssl_fingerprint pins the server's TLS "
-			                            "certificate and cannot be combined "
-			                            "with disable_ssl");
-		}
-		enable_ssl = true;
-	}
-	std::string token_text;
-	if (token) {
-		token_text = token->ToText();
-	} else if (secret) {
-		token_text = GetSecretToken(*secret);
-	}
+	std::string token;
+	QuackHeaders headers;
+	auto server_uri = ResolveClientEndpoint(context, address, parameters, token, headers);
 	auto client_id = ClientConnection::ResolveClientId(context, Option(input, "client_id"));
 	auto heartbeat = ClientConnection::ResolveHeartbeatTimeout(context, Option(input, "heartbeat_timeout"));
-	QuackUri server_uri(uri, enable_ssl);
-	if (!fingerprint.empty()) {
-		server_uri.SetSslFingerprint(fingerprint);
-	}
-	return ClientConnection::Connect(context, server_uri, token_text, client_id, heartbeat);
+	return ClientConnection::Connect(context, server_uri, token, std::move(headers), client_id, heartbeat);
 }
 
 QuackDatabase::QuackDatabase(VirtualCatalog::AttachInput &input)

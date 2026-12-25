@@ -57,10 +57,142 @@ static bool StartsWith(const std::string &text, const char *prefix) {
 	return text.compare(0, strlen(prefix), prefix) == 0;
 }
 
+//! Removes the prefix from the input, if it matches
+static bool Take(std::string &input, const std::string &prefix) {
+	if (input.compare(0, prefix.size(), prefix) != 0) {
+		return false;
+	}
+	input.erase(0, prefix.size());
+	return true;
+}
+
+//! Removes and returns everything in front of `delimiter`, or the entire input if it has none
+static std::string TakeUntil(std::string &input, char delimiter) {
+	auto result = input.substr(0, input.find(delimiter));
+	input.erase(0, result.size());
+	return result;
+}
+
+//! A port number: decimal digits only, with a value between 0 and 65535
+static bool TryParsePort(const std::string &input, uint16_t &result) {
+	uint32_t port = 0;
+	for (auto c : input) {
+		if (c < '0' || c > '9') {
+			return false;
+		}
+		// checked at every digit, so that the value cannot overflow however many digits there are
+		port = port * 10 + static_cast<uint32_t>(c - '0');
+		if (port > 65535) {
+			return false;
+		}
+	}
+	result = static_cast<uint16_t>(port);
+	return !input.empty();
+}
+
+namespace {
+
+struct ParsedUri {
+	bool ipv6 = false;
+	std::string host;
+	std::optional<uint16_t> port;
+};
+
+} // namespace
+
+static ParsedUri ParseUri(const std::string &uri_p) {
+	auto uri = Trim(Lower(uri_p));
+	if (!(Take(uri, "quack://") || Take(uri, "quack:"))) {
+		throw InvalidInputException("Invalid DuckDB Quack RPC URI, needs to start with 'quack:'");
+	}
+	ParsedUri result;
+	result.ipv6 = Take(uri, "[");
+	result.host = TakeUntil(uri, result.ipv6 ? ']' : ':');
+	if (result.ipv6 && !Take(uri, "]")) {
+		throw InvalidInputException("Invalid IPv6 URL, missing ']'");
+	}
+	if (result.host.empty()) {
+		throw InvalidInputException("Missing hostname");
+	}
+	if (result.host.find_first_of("/?#@[] \t") != std::string::npos) {
+		throw InvalidInputException("Invalid hostname \"" + result.host + "\"");
+	}
+	if (Take(uri, ":")) {
+		uint16_t port;
+		if (!TryParsePort(uri, port)) {
+			throw InvalidInputException("Invalid Port \"" + uri + "\" - must be a number between 0 and 65535");
+		}
+		result.port = port;
+	} else if (!uri.empty()) {
+		throw InvalidInputException("Invalid Quack URI \"" + uri_p + "\": unexpected \"" + uri + "\" after the host");
+	}
+	return result;
+}
+
+//! The host the way it is written in a URI
+static std::string UriHost(bool ipv6, const std::string &host) {
+	return ipv6 ? "[" + host + "]" : host;
+}
+
+QuackAddress::QuackAddress(const std::string &uri) {
+	auto parsed = ParseUri(uri);
+	ipv6 = parsed.ipv6;
+	host = std::move(parsed.host);
+	port = parsed.port.value_or(DEFAULT_PORT);
+}
+
+QuackAddress QuackAddress::WithPort(uint16_t new_port) const {
+	auto result = *this;
+	result.port = new_port;
+	return result;
+}
+
+bool QuackAddress::IsLocal() const {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1";
+}
+
+std::string QuackAddress::HttpUrl(bool ssl) const {
+	return std::string("http") + (ssl ? "s" : "") + "://" + UriHost(ipv6, host) + ":" + std::to_string(port);
+}
+
+std::string QuackAddress::ToString() const {
+	return "quack:" + UriHost(ipv6, host) + ":" + std::to_string(port);
+}
+
+QuackScope::QuackScope(const std::string &scope_p) : canonical(ALL_SERVERS) {
+	auto scope = Trim(Lower(scope_p));
+	if (scope.empty() || scope == "quack:" || scope == "quack://") {
+		return;
+	}
+	auto parsed = ParseUri(scope_p);
+	canonical += UriHost(parsed.ipv6, parsed.host);
+	if (parsed.port) {
+		canonical += ":" + std::to_string(*parsed.port);
+	}
+}
+
+QuackScope QuackScope::Server(const QuackAddress &address) {
+	return QuackScope(address.ToString());
+}
+
+QuackScope QuackScope::Host(const QuackAddress &address) {
+	return QuackScope(ALL_SERVERS + UriHost(address.IPv6(), address.Host()));
+}
+
+std::optional<QuackAddress> QuackScope::Address() const {
+	if (canonical == ALL_SERVERS) {
+		return std::nullopt;
+	}
+	return QuackAddress(canonical);
+}
+
+QuackUri::QuackUri(const QuackAddress &address_p, bool ssl_p)
+    : address(address_p), ssl(ssl_p), uri(address_p.ToString()) {
+}
+
 QuackUri::QuackUri(const QuackUri &input_p, uint16_t new_port)
-    : ssl(input_p.Ssl()), ipv6(input_p.IPv6()), host(input_p.Host()), port(new_port),
-      ssl_fingerprint(input_p.SslFingerprint()) {
-	uri = CanonicalUri();
+    : address(input_p.address.WithPort(new_port)), ssl(input_p.ssl), uri(address.ToString()),
+      ssl_fingerprint(input_p.ssl_fingerprint) {
 }
 
 std::string QuackUri::NormalizeFingerprint(const std::string &fingerprint) {
@@ -86,59 +218,6 @@ std::string QuackUri::NormalizeFingerprint(const std::string &fingerprint) {
 		                            std::to_string(result.size()));
 	}
 	return result;
-}
-
-QuackUri::QuackUri(std::string uri_p, bool ssl_p) : ssl(ssl_p), uri(Trim(std::move(uri_p))) {
-	std::string remainder;
-	if (StartsWith(uri, "quack://")) {
-		remainder = uri.substr(strlen("quack://"));
-	} else if (StartsWith(uri, "quack:")) {
-		remainder = uri.substr(strlen("quack:"));
-	} else {
-		throw InvalidInputException("Invalid DuckDB Quack RPC URI, needs to start with 'quack:'");
-	}
-	if (remainder.empty()) {
-		throw InvalidInputException("Missing hostname");
-	}
-	if (StartsWith(remainder, "[")) {
-		auto pos = remainder.find(']');
-		if (pos == std::string::npos) {
-			throw InvalidInputException("Invalid IPv6 URL, missing ']'");
-		}
-		ipv6 = true;
-		host = remainder.substr(1, pos - 1);
-		if (host.empty()) {
-			throw InvalidInputException("Missing IPv6 Address");
-		}
-		remainder = remainder.substr(pos + 1);
-	}
-	auto pos = remainder.find(':');
-	if (pos != std::string::npos) {
-		auto port_str = remainder.substr(pos + 1);
-		if (port_str.empty()) {
-			throw InvalidInputException("Invalid Port \"\"");
-		}
-		int raw_port;
-		try {
-			size_t parsed = 0;
-			raw_port = std::stoi(port_str, &parsed);
-			if (parsed != port_str.size() || raw_port < 0 || raw_port > 65535) {
-				throw std::out_of_range("port");
-			}
-		} catch (std::exception &) {
-			throw InvalidInputException("Invalid Port \"" + port_str + "\" - must be between 0 and 65535");
-		}
-		port = static_cast<uint16_t>(raw_port);
-		remainder = remainder.substr(0, pos);
-	}
-	if (!ipv6) {
-		host = remainder;
-	}
-}
-
-std::string QuackUri::Http() const {
-	return std::string("http") + (ssl ? "s" : "") + "://" + (ipv6 ? "[" + host + "]" : host) + ":" +
-	       std::to_string(port);
 }
 
 } // namespace quack

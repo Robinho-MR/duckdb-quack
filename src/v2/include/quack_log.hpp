@@ -11,6 +11,8 @@
 
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace quack {
 
@@ -44,6 +46,8 @@ struct RequestLogRecord {
 	int64_t http_start_micros = 0;
 	int64_t http_duration_us = 0;
 	idx_t http_body_length = 0;
+	//! The extra headers the request went out with
+	std::vector<std::pair<std::string, std::string>> http_headers;
 };
 
 //! Registers the Quack log type, whose entries duckdb_logs_parsed('Quack')

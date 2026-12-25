@@ -5,6 +5,7 @@
 #pragma once
 
 #include "duckdb_cpp.hpp"
+#include "quack_uri.hpp"
 
 #include <memory>
 #include <mutex>
@@ -53,15 +54,35 @@ std::string HmacSha256Hex(const std::string &key, const std::string &message);
 //! Constant-time comparison of two strings
 bool TimingSafeEqual(const std::string &a, const std::string &b);
 
-//! The quack secret for `name`, or for the path when no name is given. Without a scope match, the one quack secret
-//! there is, when `allow_single_secret`.
-std::optional<duckdb::cxx::Secret> FindQuackSecret(duckdb::cxx::Context &context,
-                                                   const std::optional<std::string> &name, const std::string &path,
-                                                   bool allow_single_secret);
+//! The options a client connects with, from ATTACH or quack_query. A NULL counts as not passed.
+struct QuackClientParameters {
+	std::optional<std::string> token;
+	//! The name of the secret that supplies the token, the certificate pin and the extra HTTP headers
+	std::optional<std::string> secret;
+	//! Unset means: decide by the address and the certificate pin
+	std::optional<bool> disable_ssl;
+	std::optional<std::string> ssl_fingerprint;
+};
+
+using QuackHeaders = std::vector<std::pair<std::string, std::string>>;
+
+//! The secret that was named, else the one that covers `address` best. The address is the one that was passed,
+//! else the one the secret is scoped to, else the default. Shared by quack_serve and the clients, so that they meet.
+QuackAddress ResolveQuackSecret(duckdb::cxx::Context &context, const std::optional<QuackAddress> &address,
+                                const std::optional<std::string> &token, const std::optional<std::string> &secret_name,
+                                std::optional<duckdb::cxx::Secret> &secret);
+//! The token that was passed, else the one of the secret; false when there is neither
+bool TryResolveToken(const std::optional<std::string> &token, const std::optional<std::string> &secret_name,
+                     const std::optional<duckdb::cxx::Secret> &secret, std::string &result);
+//! Where and how a client connects, and with which token and extra HTTP headers: what was passed wins, the rest
+//! comes from one secret
+QuackUri ResolveClientEndpoint(duckdb::cxx::Context &context, const std::optional<QuackAddress> &address,
+                               const QuackClientParameters &parameters, std::string &token, QuackHeaders &headers);
 std::string GetSecretToken(const duckdb::cxx::Secret &secret);
+//! The pinned fingerprint of the secret; empty when it has none
 std::string GetSecretFingerprint(const duckdb::cxx::Secret &secret);
-//! The one endpoint a secret is scoped to, if any
-std::optional<std::string> GetSecretEndpoint(const duckdb::cxx::Secret &secret);
+//! The EXTRA_HTTP_HEADERS of the secret; empty when it has none
+QuackHeaders GetSecretExtraHeaders(const duckdb::cxx::Secret &secret);
 
 //! Registers the table functions, scalar functions, settings, the secret type and the macros
 void RegisterQuackFunctions(duckdb::cxx::Extension &extension, duckdb::cxx::Factory &factory,
