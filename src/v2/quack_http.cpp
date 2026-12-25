@@ -2,16 +2,16 @@
 
 #include "httplib.hpp"
 
-#include <openssl/encoder.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
-#include <filesystem>
 #include <unordered_set>
 
 #ifndef _WIN32
@@ -59,6 +59,9 @@ HttpTransport::HttpTransport(const QuackUri &uri_p, int64_t timeout_seconds,
 			});
 		} else {
 			client->enable_server_certificate_verification(true);
+			if (!uri.CaCertFile().empty()) {
+				client->set_ca_cert_path(uri.CaCertFile().c_str());
+			}
 		}
 	}
 	client->set_keep_alive(true);
@@ -222,14 +225,26 @@ HttpServer::HttpServer(Context &context, QuackUri &uri, const std::optional<Serv
                        idx_t max_connections, idx_t keep_alive_timeout, Handler handler_p)
     : handler(std::move(handler_p)) {
 	if (certificate) {
-		auto &cert_file = certificate->cert_file;
-		auto &key_file = certificate->key_file;
-		server = std::make_unique<http::SSLServer>(cert_file.c_str(), key_file.c_str());
-		if (!server->is_valid()) {
-			throw IOException("Failed to set up TLS for the DuckDB Quack RPC server from certificate " + cert_file +
-			                  " and key " + key_file);
+		auto fs = context.GetFileSystem();
+		auto certificate_pem = tls::ReadFile(fs, certificate->cert_file);
+		auto private_key_pem = tls::ReadFile(fs, certificate->key_file);
+		ssl_fingerprint = tls::CertificateFingerprint(context, certificate->cert_file);
+		http::SSLServer::PemMemory pem {};
+		pem.cert_pem = certificate_pem.c_str();
+		pem.cert_pem_len = certificate_pem.size();
+		pem.key_pem = private_key_pem.c_str();
+		pem.key_pem_len = private_key_pem.size();
+		// so that a failure below is not reported with an error an earlier TLS call left behind on this thread
+		ERR_clear_error();
+		auto ssl_server = std::make_unique<http::SSLServer>(pem);
+		if (!ssl_server->is_valid()) {
+			throw IOException("Failed to set up TLS for the DuckDB Quack RPC server from certificate " +
+			                  certificate->cert_file + " and key " + certificate->key_file + ": " +
+			                  http::tls::error_string(static_cast<uint64_t>(ssl_server->ssl_last_error())));
 		}
-		ssl_fingerprint = tls::CertificateFingerprint(context, cert_file);
+		tls::AddIntermediates(*static_cast<SSL_CTX *>(ssl_server->tls_context()), certificate->cert_file,
+		                      certificate_pem);
+		server = std::move(ssl_server);
 	} else {
 		server = std::make_unique<http::Server>();
 	}
@@ -352,7 +367,7 @@ static bool PairExists(FileSystem &fs, const std::string &cert_file, const std::
 	return has_cert && has_key;
 }
 
-static void GenerateKeys(const std::string &cert_filename, const std::string &private_key_filename);
+static void GenerateKeys(FileSystem &fs, const std::string &cert_filename, const std::string &private_key_filename);
 
 ServerCertificate GetOrGenerate(Context &context, const std::string &directory_p, bool &generated) {
 	auto fs = context.GetFileSystem();
@@ -360,7 +375,7 @@ ServerCertificate GetOrGenerate(Context &context, const std::string &directory_p
 	ServerCertificate result {JoinPath(directory, CERTIFICATE_FILE), JoinPath(directory, PRIVATE_KEY_FILE)};
 	generated = !PairExists(fs, result.cert_file, result.key_file);
 	if (generated) {
-		GenerateKeys(result.cert_file, result.key_file);
+		GenerateKeys(fs, result.cert_file, result.key_file);
 	}
 	return result;
 }
@@ -376,6 +391,152 @@ ServerCertificate Resolve(Context &context, const ServerTlsConfig &config) {
 	default:
 		throw InternalException("A server without TLS has no certificate");
 	}
+}
+
+//! Releases OpenSSL objects with the function OpenSSL provides for each type
+struct OpenSSLDeleter {
+	void operator()(EVP_PKEY *key) const {
+		EVP_PKEY_free(key);
+	}
+	void operator()(X509 *certificate) const {
+		X509_free(certificate);
+	}
+	void operator()(X509_NAME *name) const {
+		X509_NAME_free(name);
+	}
+	void operator()(BIO *file) const {
+		BIO_free_all(file);
+	}
+};
+
+template <class T>
+using OpenSSLPtr = std::unique_ptr<T, OpenSSLDeleter>;
+
+static constexpr int RSA_KEY_LENGTH = 4096;
+static constexpr long CERTIFICATE_DAYS_VALID = 3650;
+static constexpr long SECONDS_PER_DAY = 24 * 60 * 60;
+static constexpr const char *COMMON_NAME = "localhost";
+
+static void Require(bool succeeded, const std::string &step) {
+	if (!succeeded) {
+		throw IOException("Failed to generate a certificate: could not " + step);
+	}
+}
+
+//! The name "CN=localhost": whom the certificate identifies
+static OpenSSLPtr<X509_NAME> CreateCertificateName() {
+	OpenSSLPtr<X509_NAME> name(X509_NAME_new());
+	Require(name != nullptr, "create the certificate name");
+	auto added = X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
+	                                        reinterpret_cast<const unsigned char *>(COMMON_NAME), -1, -1, 0);
+	Require(added == 1, "fill in the certificate name");
+	return name;
+}
+
+static OpenSSLPtr<X509> CreateSelfSignedCertificate(EVP_PKEY &key) {
+	OpenSSLPtr<X509> certificate(X509_new());
+	Require(certificate != nullptr, "create the certificate");
+	auto cert = certificate.get();
+	auto name = CreateCertificateName();
+	Require(X509_set_subject_name(cert, name.get()) == 1, "set the certificate subject");
+	Require(X509_set_issuer_name(cert, name.get()) == 1, "set the certificate issuer");
+	Require(ASN1_INTEGER_set(X509_get_serialNumber(cert), 1) == 1, "set the certificate serial number");
+	Require(X509_gmtime_adj(X509_getm_notBefore(cert), 0) != nullptr, "set the certificate start date");
+	Require(X509_gmtime_adj(X509_getm_notAfter(cert), CERTIFICATE_DAYS_VALID * SECONDS_PER_DAY) != nullptr,
+	        "set the certificate expiry date");
+	Require(X509_set_pubkey(cert, &key) == 1, "set the certificate public key");
+	Require(X509_sign(cert, &key, EVP_sha256()) != 0, "sign the certificate");
+	return certificate;
+}
+
+static OpenSSLPtr<BIO> CreateMemoryFile() {
+	OpenSSLPtr<BIO> file(BIO_new(BIO_s_mem()));
+	Require(file != nullptr, "allocate memory");
+	return file;
+}
+
+static std::string Contents(BIO &memory_file) {
+	char *data = nullptr;
+	auto size = BIO_get_mem_data(&memory_file, &data);
+	return std::string(data, static_cast<size_t>(size));
+}
+
+//! The key as PEM text, unencrypted
+static std::string ToPem(EVP_PKEY &key) {
+	auto file = CreateMemoryFile();
+	Require(PEM_write_bio_PrivateKey_traditional(file.get(), &key, nullptr, nullptr, 0, nullptr, nullptr) == 1,
+	        "encode the private key");
+	return Contents(*file);
+}
+
+static std::string ToPem(X509 &certificate) {
+	auto file = CreateMemoryFile();
+	Require(PEM_write_bio_X509(file.get(), &certificate) == 1, "encode the certificate");
+	return Contents(*file);
+}
+
+//! Creates a file, which must not exist yet: an existing file is never overwritten
+static void WriteNewFile(FileSystem &fs, const std::string &filename, const std::string &contents, bool private_file) {
+	std::vector<FileFlags> flags {FileFlags::WRITE, FileFlags::FILE_CREATE_NEW, FileFlags::EXCLUSIVE_CREATE};
+	if (private_file) {
+		flags.push_back(FileFlags::PRIVATE);
+	}
+	auto handle = fs.OpenFile(filename, flags);
+	idx_t written = 0;
+	while (written < contents.size()) {
+		auto bytes = handle.Write(contents.data() + written, contents.size() - written);
+		if (bytes == 0) {
+			throw IOException("Failed to write " + filename);
+		}
+		written += bytes;
+	}
+	handle.Sync();
+	handle.Close();
+}
+
+//! Writes a new RSA private key and a self-signed certificate for it, as PEM files
+static void GenerateKeys(FileSystem &fs, const std::string &cert_filename, const std::string &private_key_filename) {
+	OpenSSLPtr<EVP_PKEY> key(EVP_RSA_gen(RSA_KEY_LENGTH));
+	Require(key != nullptr, "generate an RSA key");
+	auto certificate = CreateSelfSignedCertificate(*key);
+	WriteNewFile(fs, private_key_filename, ToPem(*key), true);
+	WriteNewFile(fs, cert_filename, ToPem(*certificate), false);
+}
+
+std::string ReadFile(FileSystem &fs, const std::string &filename) {
+	auto handle = fs.OpenFile(filename, {FileFlags::READ});
+	std::string contents(handle.Size(), '\0');
+	idx_t read = 0;
+	while (read < contents.size()) {
+		auto bytes = handle.Read(&contents[read], contents.size() - read);
+		if (bytes == 0) {
+			break;
+		}
+		read += bytes;
+	}
+	contents.resize(read);
+	return contents;
+}
+
+//! The certificates in PEM text, in order. Empty when it holds none, or one that is malformed.
+static std::vector<OpenSSLPtr<X509>> ParseCertificates(const std::string &pem) {
+	OpenSSLPtr<BIO> file(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+	std::vector<OpenSSLPtr<X509>> certificates;
+	ERR_clear_error();
+	while (file) {
+		OpenSSLPtr<X509> certificate(PEM_read_bio_X509(file.get(), nullptr, nullptr, nullptr));
+		if (!certificate) {
+			break;
+		}
+		certificates.push_back(std::move(certificate));
+	}
+	// reading past the last certificate fails with "no start line"; any other failure is a malformed certificate
+	auto error = ERR_peek_last_error();
+	ERR_clear_error();
+	if (ERR_GET_LIB(error) != ERR_LIB_PEM || ERR_GET_REASON(error) != PEM_R_NO_START_LINE) {
+		certificates.clear();
+	}
+	return certificates;
 }
 
 static std::string Fingerprint(X509 *cert) {
@@ -396,68 +557,25 @@ static std::string Fingerprint(X509 *cert) {
 	return result;
 }
 
-std::string CertificateFingerprint(Context &, const std::string &cert_filename) {
-	std::unique_ptr<BIO, void (*)(BIO *)> cert_file {BIO_new_file(cert_filename.c_str(), "rb"), BIO_free_all};
-	if (!cert_file) {
-		throw IOException("Failed to open certificate file " + cert_filename);
+std::string CertificateFingerprint(Context &context, const std::string &cert_file) {
+	auto fs = context.GetFileSystem();
+	auto certificates = ParseCertificates(ReadFile(fs, cert_file));
+	if (certificates.empty()) {
+		throw IOException("Failed to read a PEM certificate from " + cert_file);
 	}
-	std::unique_ptr<X509, void (*)(X509 *)> cert {PEM_read_bio_X509(cert_file.get(), nullptr, nullptr, nullptr),
-	                                              X509_free};
-	if (!cert) {
-		throw IOException("Failed to read a PEM certificate from " + cert_filename);
-	}
-	return Fingerprint(cert.get());
+	return Fingerprint(certificates.front().get());
 }
 
-static constexpr int RSA_KEY_LENGTH = 4096;
-static constexpr long DAYS_VALID = 365;
-
-static void GenerateKeys(const std::string &cert_filename, const std::string &private_key_filename) {
-	std::unique_ptr<EVP_PKEY_CTX, void (*)(EVP_PKEY_CTX *)> rsa_ctx {EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr),
-	                                                                 EVP_PKEY_CTX_free};
-	if (!rsa_ctx) {
-		throw IOException("Error creating key context");
+void AddIntermediates(ssl_ctx_st &ssl_context, const std::string &cert_file, const std::string &certificate_pem) {
+	auto certificates = ParseCertificates(certificate_pem);
+	if (certificates.empty()) {
+		throw IOException("Failed to read the PEM certificates in " + cert_file);
 	}
-	EVP_PKEY *rsa_ptr = nullptr;
-	if (EVP_PKEY_keygen_init(rsa_ctx.get()) <= 0 ||
-	    EVP_PKEY_CTX_set_rsa_keygen_bits(rsa_ctx.get(), RSA_KEY_LENGTH) <= 0 ||
-	    EVP_PKEY_keygen(rsa_ctx.get(), &rsa_ptr) <= 0) {
-		throw IOException("Error creating RSA parameters");
-	}
-	std::unique_ptr<EVP_PKEY, void (*)(EVP_PKEY *)> rsa {rsa_ptr, EVP_PKEY_free};
-	std::unique_ptr<OSSL_ENCODER_CTX, void (*)(OSSL_ENCODER_CTX *)> rsa_encoder {
-	    OSSL_ENCODER_CTX_new_for_pkey(rsa.get(), OSSL_KEYMGMT_SELECT_PRIVATE_KEY, "PEM", nullptr, nullptr),
-	    OSSL_ENCODER_CTX_free};
-	if (!rsa_encoder) {
-		throw IOException("Error creating encoder context");
-	}
-	{
-		std::unique_ptr<BIO, void (*)(BIO *)> rsa_file {BIO_new_file(private_key_filename.c_str(), "wb"), BIO_free_all};
-		if (!rsa_file || !OSSL_ENCODER_to_bio(rsa_encoder.get(), rsa_file.get())) {
-			throw IOException("Error writing the private key to " + private_key_filename);
+	// the first certificate is the server's own
+	for (idx_t i = 1; i < certificates.size(); i++) {
+		if (SSL_CTX_add1_chain_cert(&ssl_context, certificates[i].get()) != 1) {
+			throw IOException("Failed to serve with the intermediate certificates in " + cert_file);
 		}
-	}
-#ifndef _WIN32
-	// owner read/write only: the private key must not be readable by other users
-	if (chmod(private_key_filename.c_str(), S_IRUSR | S_IWUSR)) {
-		unlink(private_key_filename.c_str());
-		throw IOException("Error setting permissions on key file " + private_key_filename);
-	}
-#endif
-	std::unique_ptr<X509, void (*)(X509 *)> cert {X509_new(), X509_free};
-	ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1);
-	X509_gmtime_adj(X509_get_notBefore(cert.get()), 0);
-	X509_gmtime_adj(X509_get_notAfter(cert.get()), DAYS_VALID * 24 * 3600);
-	X509_name_st *name = X509_get_subject_name(cert.get());
-	const unsigned char common_name[] = "localhost";
-	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, common_name, -1, -1, 0);
-	if (X509_set_issuer_name(cert.get(), name) != 1 || X509_set_pubkey(cert.get(), rsa.get()) != 1 ||
-	    X509_sign(cert.get(), rsa.get(), EVP_sha256()) == 0) {
-		throw IOException("Error creating certificate");
-	}
-	std::unique_ptr<BIO, void (*)(BIO *)> cert_file {BIO_new_file(cert_filename.c_str(), "wb"), BIO_free_all};
-	if (!cert_file || !PEM_write_bio_X509(cert_file.get(), cert.get())) {
-		throw IOException("Error writing the certificate to " + cert_filename);
 	}
 }
 

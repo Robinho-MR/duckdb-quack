@@ -231,7 +231,10 @@ QuackUri ResolveClientEndpoint(Context &context, const std::optional<QuackAddres
 	}
 	// no encryption on localhost and TLS elsewhere, unless disable_ssl says otherwise
 	auto ssl = parameters.disable_ssl ? !*parameters.disable_ssl : !address.IsLocal();
-	return QuackUri(address, ssl);
+	QuackUri uri(address, ssl);
+	// the CA file httpfs's transport trusts, when httpfs defines the setting
+	uri.SetCaCertFile(GetStringSetting(context.GetConfig(), "ca_cert_file", ""));
+	return uri;
 }
 
 std::string GetSecretToken(const Secret &secret) {

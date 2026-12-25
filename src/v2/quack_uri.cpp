@@ -192,7 +192,7 @@ QuackUri::QuackUri(const QuackAddress &address_p, bool ssl_p)
 
 QuackUri::QuackUri(const QuackUri &input_p, uint16_t new_port)
     : address(input_p.address.WithPort(new_port)), ssl(input_p.ssl), uri(address.ToString()),
-      ssl_fingerprint(input_p.ssl_fingerprint) {
+      ssl_fingerprint(input_p.ssl_fingerprint), ca_cert_file(input_p.ca_cert_file) {
 }
 
 std::string QuackUri::NormalizeFingerprint(const std::string &fingerprint) {

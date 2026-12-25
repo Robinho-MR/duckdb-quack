@@ -18,6 +18,8 @@
 #include <thread>
 #include <vector>
 
+struct ssl_ctx_st;
+
 namespace duckdb_httplib_openssl {
 class Client;
 class Server;
@@ -100,6 +102,10 @@ ServerCertificate GetOrGenerate(duckdb::cxx::Context &context, const std::string
 ServerCertificate Resolve(duckdb::cxx::Context &context, const ServerTlsConfig &config);
 //! The SHA-256 fingerprint of the first certificate in a PEM file, as colon-separated hex
 std::string CertificateFingerprint(duckdb::cxx::Context &context, const std::string &cert_file);
+//! A whole file, read through DuckDB's file system
+std::string ReadFile(duckdb::cxx::FileSystem &fs, const std::string &filename);
+//! Adds the certificates after the first in the PEM text, the intermediates, to the server's chain
+void AddIntermediates(ssl_ctx_st &ssl_context, const std::string &cert_file, const std::string &certificate_pem);
 } // namespace tls
 
 } // namespace quack

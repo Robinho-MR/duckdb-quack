@@ -119,6 +119,13 @@ public:
 	void SetSslFingerprint(const std::string &fingerprint) {
 		ssl_fingerprint = NormalizeFingerprint(fingerprint);
 	}
+	//! The CA certificate file the server is verified against (httpfs's `ca_cert_file`); empty for the default
+	const std::string &CaCertFile() const {
+		return ca_cert_file;
+	}
+	void SetCaCertFile(const std::string &file) {
+		ca_cert_file = file;
+	}
 	static std::string NormalizeFingerprint(const std::string &fingerprint);
 
 private:
@@ -126,6 +133,7 @@ private:
 	bool ssl;
 	std::string uri;
 	std::string ssl_fingerprint;
+	std::string ca_cert_file;
 };
 
 std::string Trim(std::string text);
